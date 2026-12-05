@@ -1,0 +1,11 @@
+**
+!Dockerfile
+!rsi_framework/
+!rsi_framework/__init__.py
+!rsi_framework/core.py
+!rsi_framework/_docker_worker.py
+!rsi_framework/tracing.py
+!rsi_framework/tools.py
+!rsi_framework/environment.py
+!rsi_framework/workspace.py
+!rsi_framework/model.py
