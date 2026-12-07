@@ -103,7 +103,7 @@ def run_search(
             # The formal protocol and holdout coordinator belong to the external experiment.
             environment = {name: source for name, source in _framework_environment().items()
                            if not name.startswith("rsi_framework/polyglot_formal")}
-            strategies = polyglot_strategies(improve_calls=None) if max_model_calls is None else polyglot_strategies()
+            strategies = polyglot_strategies(improve_calls=max_model_calls)
             root = store.create_root(*strategies, tools=starter_tools(), environment=environment)
             _write_json(root_file, {"root_version_id": root.version.version_id, "root_commit": root.commit})
         return _run_search(

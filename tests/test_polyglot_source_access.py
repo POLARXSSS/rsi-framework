@@ -144,6 +144,8 @@ class PolyglotSubmitTests(unittest.TestCase):
                                       parent=SimpleNamespace(version_id="root"))
             proposal = namespace["propose"](context)
             self.assertIn("unexpected indent (improvement.py, line 1)", requests[2][-1]["content"])
+            self.assertIn("2 model replies remain.", requests[2][0]["content"])
+            self.assertIn("This is the final model reply.", requests[3][0]["content"])
             self.assertEqual(len(requests), 4)
             self.assertEqual(proposal.patch, "test patch")
 
@@ -248,7 +250,7 @@ class PolyglotContextTests(unittest.TestCase):
 
         execute = Mock()
         namespace, context = self._improver(chat, execute)
-        with self.assertRaisesRegex(RuntimeError, "repeated.*without progress"):
+        with self.assertRaisesRegex(ImproverStalledNoNewEvidence, "repeated.*without progress"):
             namespace["propose"](context)
         self.assertEqual(len(requests), 3)
         self.assertEqual(sum("Invalid tool-call batch" in msg["content"] for msg in requests[-1]), 1)
@@ -269,7 +271,7 @@ class PolyglotContextTests(unittest.TestCase):
 
         execute = Mock(return_value=result)
         namespace, context = self._improver(chat, execute)
-        with self.assertRaisesRegex(RuntimeError, "repeated.*without progress"):
+        with self.assertRaisesRegex(ImproverStalledNoNewEvidence, "repeated.*without progress"):
             namespace["propose"](context)
 
         self.assertEqual(len(requests), 4)

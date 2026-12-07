@@ -361,6 +361,7 @@ def propose(context):
         'the host verifies the candidate later. The development task, previous_solution and test output '
         'are evidence from a separate benchmark run. Benchmark solution filenames and failed test filenames '
         'are outside the candidate workspace. Use feedback.failure_details for the reported failure cause. '
+        'Use scratch tests to validate a proposed strategy edit. Only versioned workspace edits enter a candidate. '
         'Choose which editable areas to inspect and change. task.py is the solver and improvement.py '
         'is the improver. The inline source excerpts may be clipped. Read the current Python definition '
         'with editor view_symbol and replace it with editor replace_symbol, supplying its qualified '
@@ -404,11 +405,23 @@ def propose(context):
     last_reused_pages = []
     reused_page_repetitions = 0
     reread_between_actions = False
-    for _ in (count() if MAX_CALLS is None else range(MAX_CALLS)):
+    for index in (count() if MAX_CALLS is None else range(MAX_CALLS)):
         while True:
             messages = _context_messages(
                 initial, exchanges, archived, context.parent.version_id, evidence_archive, evidence_name,
             )
+            remaining = None if MAX_CALLS is None else MAX_CALLS - index
+            if remaining == 1:
+                notice = f" This is the final model reply. Call {submit_name} with ready workspace edits or {skip_name}."
+            elif remaining is not None and remaining == MAX_CALLS // 2:
+                notice = (
+                    f" {remaining} model replies remain. Use the evidence you have to edit the agent's versioned "
+                    f"workspace, or call {skip_name} if there is no justified change."
+                )
+            else:
+                notice = ""
+            if notice:
+                messages[0] = {"role": "system", "content": system + notice}
             try:
                 response = chat(messages, tools=definitions, tool_choice="required")
             except ModelContextBudgetError:
@@ -541,7 +554,9 @@ def propose(context):
                     raise ImproverStalledNoNewEvidence(
                         "The same tool action and previously shown evidence repeated without progress."
                     )
-                raise RuntimeError("The improver repeated the same tool call or format error without progress.")
+                raise ImproverStalledNoNewEvidence(
+                    "The improver repeated the same tool call or format error without progress."
+                )
             if repetitions == 2:
                 notice = "That action repeated without progress."
                 if evidence_ids:

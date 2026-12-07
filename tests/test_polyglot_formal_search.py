@@ -89,7 +89,7 @@ class PolyglotFormalSearchTests(unittest.TestCase):
             directory = Path(temporary)
             options = {
                 "image": _IMAGE, "development_schedule": (_DEVELOPMENT,) * 3, "scoring": (_SCORING,),
-                "max_rounds": 3, "checkpoints": (0, 1, 2, 3), "assessor": _assess,
+                "max_rounds": 3, "checkpoints": (0, 1, 2, 3), "assessor": _assess, "max_model_calls": 16,
             }
             original_run_next = SearchRoundRunner.run_next
 
@@ -98,10 +98,11 @@ class PolyglotFormalSearchTests(unittest.TestCase):
                 self.assertEqual(result.search_result.step.step_id, 1)
                 raise InterruptedError("Interrupted before writing the per-round projection.")
 
-            with (patch("rsi_framework.polyglot_formal_search.polyglot_strategies", return_value=(_TASK, _IMPROVER)),
+            with (patch("rsi_framework.polyglot_formal_search.polyglot_strategies", return_value=(_TASK, _IMPROVER)) as strategies,
                   patch.object(SearchRoundRunner, "run_next", stop_after_first_round)):
                 with self.assertRaises(InterruptedError):
                     run_search(directory, _Dataset(), _Model(), **options)
+            strategies.assert_called_once_with(improve_calls=16)
             root_scoring = _read(directory / "root-scoring.json")
             self.assertFalse((directory / "checkpoints.json").exists())
 
