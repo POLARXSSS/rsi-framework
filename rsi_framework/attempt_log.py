@@ -315,6 +315,8 @@ class AttemptLog:
             raise
         return AttemptLog(path, _read_only=True)
 
+    # Improvement attempts and candidate registration.
+
     def begin(
         self, parent_version_id: str, *, experiment_id: str | None = None, task_run_id: str | None = None,
         attempt_id: str | None = None,
@@ -394,6 +396,8 @@ class AttemptLog:
     def get(self, attempt_id: str, *, _timeout: float = 15) -> AttemptRecord:
         with self._connection(_timeout) as conn:
             return self._get(conn, attempt_id)
+
+    # Task runs and assessment history.
 
     def begin_task_run(
         self, task: TaskRequest, *, experiment_id: str | None, version_id: str, commit: str,
@@ -531,6 +535,8 @@ class AttemptLog:
                 (experiment_id, task_id, limit),
             )
             return tuple(_record(row) for row in rows)
+
+    # Task trajectories, history exchanges and tool events.
 
     def record_task_trajectory_event(
         self, run_id: str, kind: str, payload: dict[str, JsonValue],
@@ -705,6 +711,8 @@ class AttemptLog:
             )
             return tuple(_record(row) for row in rows)
 
+    # Frozen proposal and worker interactions for replay.
+
     def record_history_exchange(self, attempt_id: str, exchange: HistoryExchange) -> None:
         with self._connection(timeout=1) as conn:
             added = conn.execute(
@@ -869,6 +877,8 @@ class AttemptLog:
         with self._connection(_timeout) as conn:
             rows = conn.execute(query + " ORDER BY started_at, rowid", args)
             return tuple(_worker_call(row) for row in rows)
+
+    # Effect evaluations and the experiences derived from them.
 
     def record_effect_observations(
         self,

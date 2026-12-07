@@ -194,6 +194,8 @@ class DockerStrategyRuntime(TaskRecoveryMixin, EffectRecoveryMixin):
         self._model = model
         self._max_model_calls = max_model_calls
 
+    # Model bridge and frozen recovery settings.
+
     def _model_config(self) -> dict[str, JsonValue] | None:
         if self._model is None:
             return None
@@ -306,6 +308,8 @@ class DockerStrategyRuntime(TaskRecoveryMixin, EffectRecoveryMixin):
         return TaskObservation(archived.version.version_id, duration, output, error, operation,
                                history_queries=queries, patch_status=patch_status, trace=events,
                                failure_kind=failure_kind)
+
+    # Task execution and candidate admission.
 
     def solve(self, version: AgentVersion, task_input: JsonValue) -> JsonValue:
         archived = self._store.load(version.version_id)
@@ -553,6 +557,8 @@ class DockerStrategyRuntime(TaskRecoveryMixin, EffectRecoveryMixin):
             attempt_id, AttemptStatus.ARCHIVED, duration_ms=None, child_commit=child.commit,
         )
 
+    # Evaluation of archived candidates and recorded effects.
+
     def evaluate_improvement(
         self,
         log: AttemptLog,
@@ -735,6 +741,8 @@ class DockerStrategyRuntime(TaskRecoveryMixin, EffectRecoveryMixin):
         except (GitVersionError, OSError) as exc:
             return {"status": "error", "error": str(exc)}
         return {"status": "applied"}
+
+    # Worker requests and proposal decoding.
 
     def propose(
         self,
@@ -929,6 +937,8 @@ class DockerStrategyRuntime(TaskRecoveryMixin, EffectRecoveryMixin):
         capture.log.finish_worker_call(call_id, response=result, duration_ms=(perf_counter_ns() - started) // 1_000_000)
         return result
 
+    # Replay of previously recorded worker interactions.
+
     def replay_worker_call(self, log: AttemptLog, call_id: str) -> ReplayComparison:
         """Rerun one frozen Docker request without updating the archive or ledger."""
         call = log.worker_call(call_id)
@@ -1106,6 +1116,8 @@ class DockerStrategyRuntime(TaskRecoveryMixin, EffectRecoveryMixin):
             trace_matches=trace_matches,
             tool_matches=tool_matches, tool_difference=tool_difference,
         )
+
+    # Docker container lifecycle and protocol frames.
 
     def _execute_request(
         self, image: str, request: bytes, history: HistoryChannel | None, *,

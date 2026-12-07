@@ -3,6 +3,9 @@
 from .git_store import StrategySource
 
 
+# These fragments are assembled as the versioned task.py and improvement.py.
+# Keep comments for readers outside the fragments when they describe the host module.
+
 _COMMON = '''\
 import json
 
@@ -51,6 +54,8 @@ def _action_calls(response):
 
 '''
 
+
+# Solver entry point and single-response fallback for older workers.
 
 _TASK = '''\
 def _reply(messages, *, diagnostic=None):
@@ -155,6 +160,8 @@ def solve_task(order):
 '''
 
 
+# Solver actions for writing, checking and submitting in a task workspace.
+
 _TASK_WORKSPACE = '''\
 def _solve_workspace_task(public, tools, limits):
     from rsi_framework.model import ModelContextBudgetError
@@ -240,6 +247,8 @@ def _solve_workspace_task(public, tools, limits):
     return task_submission(reason="model_call_budget")
 '''
 
+
+# Improvement loop, structured actions and the history bridge.
 
 _IMPROVER = '''\
 
@@ -738,6 +747,8 @@ def _compact_exchanges(exchanges, archived):
 
 '''
 
+
+# Source evidence and context recovery for the improvement strategy.
 
 _EVIDENCE = r'''
 import ast

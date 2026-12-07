@@ -1,0 +1,36 @@
+# This file may be used to create an environment using:
+# $ conda create --name <env> --file <this file>
+# platform: linux-64
+@EXPLICIT
+https://repo.anaconda.com/pkgs/main/linux-64/_libgcc_mutex-0.1-main.conda#c3473ff8bdb3d124ed5ff11ec380d6f9
+https://repo.anaconda.com/pkgs/main/linux-64/_openmp_mutex-5.1-52_gnu.conda#8c74a3d91bfc4b484c91ed7201f84fba
+https://repo.anaconda.com/pkgs/main/noarch/ca-certificates-2026.11.5-h59cdc77_0.conda#96a88c504da0ec1460d1a162e2476d91
+https://repo.anaconda.com/pkgs/main/linux-64/ld_impl_linux-64-2.44-h9e0c5a2_3.conda#c563bb71f4df90fc3b92cde204827564
+https://repo.anaconda.com/pkgs/main/noarch/tzdata-2026c-he532380_0.conda#448fc60cd3fb615bf69e242f8aa22914
+https://repo.anaconda.com/pkgs/main/linux-64/libgcc-15.2.0-h69a1729_8.conda#44a53b93cf0953bde4b0f4e610cef1c3
+https://repo.anaconda.com/pkgs/main/linux-64/libexpat-2.10.0-h7354ed3_0.conda#e281b5956ecb304017b4519113d62e27
+https://repo.anaconda.com/pkgs/main/linux-64/libgcc-ng-15.2.0-h166f726_8.conda#b3f01816cd1e046648fff257be7b0248
+https://repo.anaconda.com/pkgs/main/linux-64/libstdcxx-15.2.0-h39759b7_8.conda#157776d72d1eba48854127f461b729cc
+https://repo.anaconda.com/pkgs/main/linux-64/libzlib-1.3.2-h47b2149_0.conda#d78e716b8773cada946b76eaa4e6a471
+https://repo.anaconda.com/pkgs/main/linux-64/openssl-3.5.9-h1b28b03_0.conda#32b8e1dff76a46d4ace2ca1fd6305c9e
+https://repo.anaconda.com/pkgs/main/linux-64/pthread-stubs-0.3-h47b2149_2.conda#bcec658a2b5d21bbb5bf97c4548a7cf3
+https://repo.anaconda.com/pkgs/main/linux-64/xorg-xorgproto-2025.1-h47b2149_0.conda#8a3b4f37da6497f1475e151bdc91c611
+https://repo.anaconda.com/pkgs/main/linux-64/xz-5.8.4-h140a991_0.conda#7712927976fb4031fa3ff6424106b3de
+https://repo.anaconda.com/pkgs/main/linux-64/bzip2-1.0.8-h5eee18b_6.conda#f21a3ff51c1b271977f53ce956a69297
+https://repo.anaconda.com/pkgs/main/linux-64/libffi-3.4.8-h06d3fd0_3.conda#cc7c0dee0dd82e6cb7ac6bc41abb68ea
+https://repo.anaconda.com/pkgs/main/linux-64/libnsl-2.0.0-h5eee18b_0.conda#55e3f1b0c2a70454cdf1a5d64fb44752
+https://repo.anaconda.com/pkgs/main/linux-64/libuuid-1.41.5-h5eee18b_0.conda#4a6a2354414c9080327274aa514e5299
+https://repo.anaconda.com/pkgs/main/linux-64/ncurses-6.6-hfaaeb4e_0.conda#f48732796aeb8f94aaebd16cee789513
+https://repo.anaconda.com/pkgs/main/linux-64/xorg-libxau-1.0.12-h9b100fa_0.conda#a8005a9f6eb903e113cd5363e8a11459
+https://repo.anaconda.com/pkgs/main/linux-64/xorg-libxdmcp-1.1.5-h9b100fa_0.conda#c284a09ddfba81d9c4e740110f09ea06
+https://repo.anaconda.com/pkgs/main/linux-64/zlib-1.3.2-h47b2149_0.conda#95257497fc7a2390d61d46eebd18bdb5
+https://repo.anaconda.com/pkgs/main/linux-64/libxcb-1.17.0-h9b100fa_0.conda#fdf0d380fa3809a301e2dbc0d5183883
+https://repo.anaconda.com/pkgs/main/linux-64/readline-8.3-hc2a1206_0.conda#8578e006d4ef5cb98a6cda232b3490f6
+https://repo.anaconda.com/pkgs/main/linux-64/sqlite-3.54.1-h795bf6d_0.conda#aa961950902decd58ff93a44ad86b214
+https://repo.anaconda.com/pkgs/main/linux-64/xorg-libx11-1.8.14-h65de747_0.conda#b2f04deb8085b15c3d4d60a92e380e67
+https://repo.anaconda.com/pkgs/main/linux-64/tk-8.6.15-h54e0aa7_0.conda#1fa91e0c4fc9c9435eda3f1a25a676fd
+https://repo.anaconda.com/pkgs/main/linux-64/python-3.11.18-hd9cb797_0.conda#cbc3e0d80a1cf9e43ef12c1ea2a1fec5
+https://repo.anaconda.com/pkgs/main/linux-64/packaging-26.3-py311h06a4308_0.conda#591aad927a58ae6c3bca97287dcc6e39
+https://repo.anaconda.com/pkgs/main/linux-64/setuptools-84.2.1-py311h06a4308_0.conda#e2f8521a32822b176b3d9e3cfbc3d018
+https://repo.anaconda.com/pkgs/main/linux-64/wheel-0.48.0-py311h06a4308_0.conda#518a6e3ea2393e887820cd94ca4862b3
+https://repo.anaconda.com/pkgs/main/noarch/pip-26.2.2-pyhc872135_0.conda#bc9c5f469c71904c0c4a198cfbb42ff0

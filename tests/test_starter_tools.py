@@ -147,7 +147,7 @@ class StarterToolRegistryTests(unittest.TestCase):
         with TemporaryDirectory() as directory:
             path = Path(directory) / "large.txt"
             lines = [f"{number:03} sample line\n" for number in range(2000)]
-            path.write_text("".join(lines), encoding="utf-8")
+            path.write_text("".join(lines), encoding="utf-8", newline="\n")
             first = _starter_editor._view(path, "large.txt", None)
             self.assertTrue(first["truncated"])
             next_line = first["next_line"]
@@ -164,7 +164,7 @@ class SourceReadMetadataTests(unittest.TestCase):
     def test_editor_distinguishes_a_page_from_the_end_of_the_file(self):
         with TemporaryDirectory() as directory:
             path = Path(directory) / "task.py"
-            path.write_text("first\nsecond\nthird\n", encoding="utf-8")
+            path.write_text("first\nsecond\nthird\n", encoding="utf-8", newline="\n")
             with patch.object(_starter_editor, "_VIEW_LIMIT", 9):
                 first = _starter_editor._view(path, "task.py", None)
                 second = _starter_editor._view(path, "task.py", [first["next_line"], 3])
