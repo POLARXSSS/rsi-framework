@@ -1,5 +1,6 @@
 """Exercise formal checkpoints and resume with real Git and a deterministic worker."""
 
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -12,6 +13,7 @@ from rsi_framework.attempt_log import AttemptLog
 from rsi_framework.core import TaskRequest
 from rsi_framework.effect_evidence import EffectVerdict, TaskAssessment
 from rsi_framework.git_store import StrategySource
+from rsi_framework.polyglot import POLYGLOT_ASSESSOR_ID, POLYGLOT_DEVELOPMENT_ASSESSOR_ID
 from rsi_framework.polyglot_formal_search import run_search
 from rsi_framework.search_round import SearchRoundRunner
 
@@ -63,6 +65,19 @@ def _assess(task, observation):
     return TaskAssessment(verdict, "Checked positive output.")
 
 
+class _DiagnosticAssessor:
+    def __init__(self):
+        self.development_outputs = []
+
+    def __call__(self, task, observation):
+        return _assess(task, observation)
+
+    def assess_development(self, task, observation):
+        assert task.task_id == _DEVELOPMENT, task.task_id
+        self.development_outputs.append(observation.output)
+        return replace(_assess(task, observation), evidence={"development_only": True})
+
+
 def _read(path):
     return json.loads(path.read_text(encoding="utf-8"))
 
@@ -90,7 +105,11 @@ class PolyglotFormalSearchTests(unittest.TestCase):
             root_scoring = _read(directory / "root-scoring.json")
             self.assertFalse((directory / "checkpoints.json").exists())
 
+            diagnostic_assessor = _DiagnosticAssessor()
+            options["assessor"] = diagnostic_assessor
             final = run_search(directory, _Dataset(), _Model(), **options)
+            self.assertEqual(diagnostic_assessor.development_outputs, [])
+            self.assertNotIn("development_assessor_id", _read(directory / "search-config.json"))
             self.assertEqual(final["stop_reason"], "max_rounds")
             self.assertEqual(final["rounds_completed"], 3)
             self.assertEqual(_read(directory / "root-scoring.json"), root_scoring)
@@ -105,3 +124,28 @@ class PolyglotFormalSearchTests(unittest.TestCase):
             self.assertEqual(run_search(directory, _Dataset(), _Model(), **options), final)
             log = AttemptLog(directory / "attempts.sqlite3")
             self.assertEqual(len(log.list_experiences(experiment_id="poly-formal-dev", kind="success")), 2)
+
+    def test_diagnostics_are_scoped_to_development_and_its_verification(self):
+        with TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            assessor = _DiagnosticAssessor()
+            with patch("rsi_framework.polyglot_formal_search.polyglot_strategies", return_value=(_TASK, _IMPROVER)):
+                final = run_search(
+                    directory, _Dataset(), _Model(), image=_IMAGE, development_schedule=(_DEVELOPMENT,),
+                    scoring=(_SCORING,), max_rounds=1, checkpoints=(0, 1), assessor=assessor,
+                )
+
+            self.assertEqual(assessor.development_outputs, [0, 1])
+            self.assertEqual([point["search_score"] for point in final["checkpoints"]], [0.0, 1.0])
+            self.assertEqual(_read(directory / "search-config.json")["development_assessor_id"],
+                             POLYGLOT_DEVELOPMENT_ASSESSOR_ID)
+            log = AttemptLog(directory / "attempts.sqlite3")
+            (row,) = _read(directory / "rounds.json")["rounds"]
+            for case in (row["developer_case"], *row["verification"]):
+                run = log.task_run_with_assessment(case["run_id"])
+                self.assertEqual(run.assessor_id, POLYGLOT_DEVELOPMENT_ASSESSOR_ID)
+                self.assertEqual(run.assessment.evidence, {"development_only": True})
+            for case in (*_read(directory / "root-scoring.json")["cases"], *row["online_scoring"]):
+                run = log.task_run_with_assessment(case["run_id"])
+                self.assertEqual(run.assessor_id, POLYGLOT_ASSESSOR_ID)
+                self.assertIsNone(run.assessment.evidence)

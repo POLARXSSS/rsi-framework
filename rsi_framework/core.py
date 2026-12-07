@@ -184,6 +184,17 @@ class HistoryQueryError(RuntimeError):
     """The host could not answer a history request."""
 
 
+class ModelContextBudgetError(HistoryQueryError):
+    """The model input leaves insufficient room for the requested completion."""
+
+
+class ImproverStalledNoNewEvidence(RuntimeError):
+    """End an improvement attempt whose repeated reads yield no new evidence."""
+
+
+MODEL_CONTEXT_BUDGET_ERROR = "model_context_budget_error"
+TASK_MODEL_RESPONSE_BYTES = 4 * 1024 * 1024
+IMPROVER_STALLED_NO_NEW_EVIDENCE = "stalled_no_new_evidence"
 FATAL_IMPROVER_ERROR = "fatal_improver_error"
 
 
@@ -192,6 +203,7 @@ class HistoryReader(Protocol):
 
     def read_task_run(
         self, run_id: str, *, field: str, offset: int = 0, limit: int = 128 * 1024,
+        event_id: int | None = None,
     ) -> dict[str, JsonValue] | None: ...
 
     def list_attempts(
@@ -295,6 +307,7 @@ class TaskHistoryReader(Protocol):
 
     def read_task_run(
         self, run_id: str, *, field: str, offset: int = 0, limit: int = 128 * 1024,
+        event_id: int | None = None,
     ) -> dict[str, JsonValue] | None: ...
 
 

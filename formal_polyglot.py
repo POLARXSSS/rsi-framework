@@ -22,6 +22,7 @@ _LINEAGE_SEEDS = (17, 29, 53)
 _SPLIT_SEED = 20261205
 _CHECKPOINTS = (0, 5, 10, 15, 20)
 _SEARCH_BUDGET_SECONDS = 24 * 60 * 60
+_CONTEXT_WINDOW = 262_144
 
 
 def _read(path: Path) -> dict:
@@ -105,9 +106,10 @@ def prepare(directory: Path, archive: Path, model: str, model_revision: str, wor
     experiment = {
         "benchmark": benchmark, "archive": str(archive), "split_seed": _SPLIT_SEED,
         "model": model, "model_revision": model_revision, "worker_image": _image_id(worker),
-        "assessor_images": assessor_images, "context_window": 32768,
-        "temperature": 0.0, "enable_thinking": False, "max_tokens": 16384,
-        "worker_timeout": 600, "model_timeout": 600, "max_model_calls": None,
+        "assessor_images": assessor_images, "context_window": _CONTEXT_WINDOW,
+        "temperature": 0.0, "enable_thinking": False, "max_tokens": 32_768,
+        "model_context_budget": {"min_completion_tokens": 4096, "context_margin": 256},
+        "worker_timeout": None, "model_timeout": None, "max_model_calls": None,
         "assessor_timeout": 20, "checkpoints": list(_CHECKPOINTS),
         "search_budget_seconds": _SEARCH_BUDGET_SECONDS, "max_rounds": _CHECKPOINTS[-1],
         "search_policy": {"exploration_weight": policy.exploration_weight,
@@ -129,10 +131,13 @@ def _lineage(directory: Path, seed: str, experiment: dict) -> tuple[Path, dict]:
 
 def _run_dependencies(experiment: dict, settings: dict) -> tuple[PolyglotDataset, VLLMClient, PolyglotPythonAssessor]:
     dataset = PolyglotDataset(experiment["archive"])
+    budget = experiment.get("model_context_budget")
+    budget_options = {} if budget is None else {"context_window": experiment["context_window"], **budget}
     client = VLLMClient(settings["endpoint"], experiment["model"], model_revision=experiment["model_revision"],
                         timeout_seconds=experiment["model_timeout"], max_tokens=experiment["max_tokens"],
                         temperature=experiment["temperature"],
-                        chat_template_kwargs={"enable_thinking": experiment["enable_thinking"]})
+                        chat_template_kwargs={"enable_thinking": experiment["enable_thinking"]},
+                        **budget_options)
     client.check_model()
     assessor = PolyglotPythonAssessor(dataset, timeout_seconds=experiment["assessor_timeout"])
     assessor._image_ids.update(experiment["assessor_images"])

@@ -17,6 +17,7 @@ from time import perf_counter_ns
 from types import MappingProxyType, ModuleType
 
 from .core import JsonValue
+from .tool_output import _install_tool_outputs
 
 _NAME = re.compile(r"[a-z][a-z0-9_]{0,63}")
 _ROLES = ("task", "improvement")
@@ -43,7 +44,8 @@ class ToolRegistry:
 
     Register or change a tool in the candidate's `tools.json` and
     `tools/<name>.py`. Each manifest entry declares a unique name, description,
-    roles, and a flat object parameter schema. Its source defines a synchronous
+    roles, and a flat object parameter schema with optional array and string
+    constraints. Its source defines a synchronous
     `run(arguments)` function that returns a JSON value. An archived child's
     tools are loaded when it runs. Its strategy can call a visible tool with
     `call_tool(name, arguments)`.
@@ -153,16 +155,43 @@ def _validate_parameters(name: str, parameters: JsonValue) -> dict[str, JsonValu
     if any(not isinstance(key, str) or key not in properties for key in required) or len(set(required)) != len(required):
         raise ValueError(f"Tool {name} required fields must be unique declared properties.")
     for key, spec in properties.items():
-        if (not key or not isinstance(spec, dict) or spec.keys() - {"type", "description"}
-                or not isinstance(spec.get("type"), str) or spec["type"] not in _TYPES
-                or ("description" in spec and not isinstance(spec["description"], str))):
-            raise ValueError(f"Tool {name} property {key!r} requires a supported JSON type.")
+        _validate_property(name, key, spec)
     return {
         "type": "object",
         "properties": properties,
         "required": sorted(required),
         "additionalProperties": additional,
     }
+
+
+def _validate_property(name: str, key: str, spec: JsonValue) -> None:
+    label = f"Tool {name} property {key!r}"
+    if (not key or not isinstance(spec, dict)
+            or not isinstance(spec.get("type"), str) or spec["type"] not in _TYPES
+            or ("description" in spec and not isinstance(spec["description"], str))):
+        raise ValueError(f"{label} requires a supported JSON type and an optional string description.")
+    kind = spec["type"]
+    constraints = {
+        "array": {"items", "minItems", "maxItems"},
+        "string": {"enum", "minLength"},
+    }
+    if spec.keys() - {"type", "description"} - constraints.get(kind, set()):
+        raise ValueError(f"{label} contains an unsupported constraint for type {kind}.")
+    for field in ("minItems", "maxItems", "minLength"):
+        if field in spec and (type(spec[field]) is not int or spec[field] < 0):
+            raise ValueError(f"{label} {field} must be a nonnegative integer.")
+    if "maxItems" in spec and spec.get("minItems", 0) > spec["maxItems"]:
+        raise ValueError(f"{label} minItems cannot exceed maxItems.")
+    if "items" in spec:
+        items = spec["items"]
+        if (not isinstance(items, dict) or items.keys() != {"type"}
+                or not isinstance(items["type"], str) or items["type"] not in _TYPES):
+            raise ValueError(f"{label} items must specify one supported JSON type.")
+    if "enum" in spec:
+        values = spec["enum"]
+        if (not isinstance(values, list) or not values or any(not isinstance(value, str) for value in values)
+                or len(set(values)) != len(values)):
+            raise ValueError(f"{label} enum must contain one or more unique strings.")
 
 
 def _validate_implementation(name: str, source: str) -> None:
@@ -292,7 +321,8 @@ def _install_tools(
     runtime = _ToolRuntime(payload, record_tool_events)
     token = _active_tools.set(runtime)
     try:
-        yield
+        with _install_tool_outputs():
+            yield
     finally:
         _active_tools.reset(token)
         for module in runtime.modules.values():
@@ -358,11 +388,31 @@ def _check_arguments(name: str, arguments: dict[str, JsonValue], schema: dict[st
         if not isinstance(field, str):
             raise ValueError(f"Tool {name} argument names must be strings.")
         if field in properties:
-            expected = properties[field]["type"]
-            if type(value) not in _TYPES[expected]:
-                raise ValueError(f"Tool {name} argument {field} must have type {expected}.")
+            _check_property(name, field, value, properties[field])
         elif not schema["additionalProperties"]:
             raise ValueError(f"Tool {name} has no argument named {field}.")
+
+
+def _check_property(name: str, field: str, value: JsonValue, spec: dict[str, JsonValue]) -> None:
+    kind = spec["type"]
+    if type(value) not in _TYPES[kind]:
+        problem = f"must have type {kind}"
+    elif "minLength" in spec and len(value) < spec["minLength"]:
+        problem = f"must have a length of at least {spec['minLength']}"
+    elif "enum" in spec and value not in spec["enum"]:
+        problem = f"must be one of {', '.join(repr(option) for option in spec['enum'])}"
+    elif "minItems" in spec and len(value) < spec["minItems"]:
+        problem = f"must contain at least {spec['minItems']} items"
+    elif "maxItems" in spec and len(value) > spec["maxItems"]:
+        problem = f"must contain at most {spec['maxItems']} items"
+    elif "items" in spec and any(type(item) not in _TYPES[spec["items"]["type"]] for item in value):
+        problem = f"must contain only items of type {spec['items']['type']}"
+    else:
+        return
+    message = f"Tool {name} argument {field} {problem}."
+    if hint := spec.get("description"):
+        message += f" {hint}"
+    raise ValueError(message)
 
 
 def _copy_json(value: JsonValue, label: str) -> JsonValue:

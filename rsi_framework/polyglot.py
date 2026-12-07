@@ -22,11 +22,16 @@ POLYGLOT_REVISION = "7e0611e77b54e2dea774cdc0aa00cf9f7ed6144f"
 POLYGLOT_ARCHIVE_SHA256 = "98c528e991135c82ff309d297e140dd3f648b9e466785f58d251cf2ef8496203"
 POLYGLOT_ARCHIVE_URL = f"https://github.com/Aider-AI/polyglot-benchmark/archive/{POLYGLOT_REVISION}.zip"
 POLYGLOT_ASSESSOR_ID = f"polyglot-python-{POLYGLOT_REVISION[:8]}-v1"
+POLYGLOT_DEVELOPMENT_ASSESSOR_ID = f"{POLYGLOT_ASSESSOR_ID}-development-diagnostics-v1"
 _ROOT = f"polyglot-benchmark-{POLYGLOT_REVISION}"
 _META = re.compile(rf"{_ROOT}/([a-z]+)/exercises/practice/([a-z0-9-]+)/[.]meta/config[.]json")
 _IMAGE_PREFIX = "dgm-a565fd2-polyglot.eval.x86_64."
 _PYTHON = "/opt/miniconda3/envs/testbed/bin/python"
 _OUTPUT_LIMIT = 4096
+_DIAGNOSTICS_LIMIT = 64 * 1024
+_DIAGNOSTIC_RECORDS = 16
+_DIAGNOSTICS_NAME = "_rsi_polyglot_diagnostics"
+_DIAGNOSTICS_FRAME = b"\x1eRSI_FAILURE_DETAILS "
 _TEST_COUNTS = re.compile(r"\b(\d+) (passed|failed|errors?|skipped|xfailed|xpassed|deselected)\b")
 _FAILED_TEST = re.compile(r"^(FAILED|ERROR)\s+(\S+)", re.MULTILINE)
 
@@ -122,6 +127,13 @@ class PolyglotPythonAssessor:
         self._image_ids: dict[str, str] = {}
 
     def __call__(self, task: TaskRequest, observation: TaskObservation) -> TaskAssessment:
+        return self._assess(task, observation, development=False)
+
+    def assess_development(self, task: TaskRequest, observation: TaskObservation) -> TaskAssessment:
+        """Run the same tests and collect bounded failure details for the development task."""
+        return self._assess(task, observation, development=True)
+
+    def _assess(self, task: TaskRequest, observation: TaskObservation, *, development: bool) -> TaskAssessment:
         instance_id = task.task_input["instance_id"]
         evidence = {
             "instance_id": instance_id, "benchmark_revision": POLYGLOT_REVISION,
@@ -130,6 +142,8 @@ class PolyglotPythonAssessor:
             "stdout": "", "stderr": "", "stdout_truncated": False, "stderr_truncated": False,
             "test_counts": {}, "failed_tests": [],
         }
+        if development:
+            evidence["failure_details"] = []
 
         def finish(verdict: EffectVerdict, status: str, diagnostic: str) -> TaskAssessment:
             return TaskAssessment(verdict, diagnostic, evidence={"status": status, **evidence})
@@ -173,8 +187,10 @@ class PolyglotPythonAssessor:
             command = [
                 "/usr/bin/timeout", "-k", "2", str(self._timeout), _PYTHON, "-B", "-m", "pytest",
                 "-q", "--tb=no", "--show-capture=no", "--disable-warnings", "-p", "no:cacheprovider",
-                "--", *sorted(tests),
             ]
+            if development:
+                command.extend(("-p", _DIAGNOSTICS_NAME))
+            command.extend(("--", *sorted(tests)))
             evidence["command"] = command
             with TemporaryDirectory(prefix="rsi-polyglot-") as directory:
                 root = Path(directory)
@@ -183,10 +199,13 @@ class PolyglotPythonAssessor:
                     path = root / name
                     path.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
                     path.write_bytes(data)
-                code, streams = _run_tests(digest, command, root, self._timeout + 15)
+                code, streams = _run_tests(digest, command, root, self._timeout + 15, development=development)
+                details_frame = streams.pop("failure_details_frame", b"")
                 evidence.update(streams)
                 evidence["exit_code"] = code
                 evidence.update(_test_summary(streams["stdout"], streams["stdout_truncated"]))
+                if development and code in (1, 2):
+                    evidence["failure_details"] = _failure_details(details_frame, evidence["failed_tests"])
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             evidence["elapsed_ms"] = round((time.monotonic() - started) * 1000)
             evidence["error_type"] = type(error).__name__
@@ -213,7 +232,42 @@ def _test_summary(stdout: str, truncated: bool) -> dict:
     }
 
 
-def _run_tests(image: str, command: list[str], directory: Path, timeout_seconds: int) -> tuple[int, dict]:
+def _failure_details(payload: bytes, failed_tests: list[dict[str, str]]) -> list[dict[str, str]]:
+    """Read only known fields for tests already identified in the verdict stream."""
+    if not payload or len(payload) > _DIAGNOSTICS_LIMIT:
+        return []
+    try:
+        records = json.loads(payload)
+    except (ValueError, RecursionError):
+        return []
+    if not isinstance(records, list):
+        return []
+
+    failed_ids = {item["id"] for item in failed_tests}
+    seen: set[str] = set()
+    details = []
+    for record in records[:_DIAGNOSTIC_RECORDS]:
+        if not isinstance(record, dict):
+            continue
+        test_id, exception_type = record.get("test_id"), record.get("exception_type")
+        if (not isinstance(test_id, str) or len(test_id) > 256 or test_id not in failed_ids or test_id in seen
+                or not _diagnostic_identifier(exception_type)):
+            continue
+        detail = {"test_id": test_id, "exception_type": exception_type}
+        object_type, attribute = record.get("object_type"), record.get("missing_attribute")
+        if exception_type == "AttributeError" and _diagnostic_identifier(object_type) and _diagnostic_identifier(attribute):
+            detail.update(object_type=object_type, missing_attribute=attribute)
+        details.append(detail)
+        seen.add(test_id)
+    return details
+
+
+def _diagnostic_identifier(value: object) -> bool:
+    return isinstance(value, str) and len(value) <= 96 and value.isidentifier()
+
+
+def _run_tests(image: str, command: list[str], directory: Path, timeout_seconds: int, *,
+               development: bool = False) -> tuple[int, dict]:
     name = f"rsi-poly-judge-{uuid.uuid4().hex}"
     arguments = [
         "docker", "run", "--rm", "--name", name, "--pull=never", "--network=none", "--read-only",
@@ -224,13 +278,34 @@ def _run_tests(image: str, command: list[str], directory: Path, timeout_seconds:
         "--tmpfs", "/testbed:ro,nosuid,nodev,noexec,size=1m",
         "--mount", f"type=bind,source={directory.resolve()},target=/submission,readonly",
         "--workdir", "/submission", "--entrypoint", command[0],
-        "--env", "PYTEST_DISABLE_PLUGIN_AUTOLOAD=1", image, *command[1:],
+        "--env", "PYTEST_DISABLE_PLUGIN_AUTOLOAD=1",
     ]
+    if development:
+        plugin = Path(__file__).with_name("_polyglot_diagnostics.py").resolve()
+        arguments.extend((
+            "--mount", f"type=bind,source={plugin},target=/rsi-hooks/{_DIAGNOSTICS_NAME}.py,readonly",
+            "--env", "PYTHONPATH=/rsi-hooks",
+        ))
+    arguments.extend((image, *command[1:]))
     buffers = {stream: bytearray() for stream in ("stdout", "stderr")}
     totals = dict.fromkeys(buffers, 0)
+    details_frame: bytes | None = None
 
     def drain(stream: str, pipe) -> None:
-        while chunk := pipe.read(4096):
+        nonlocal details_frame
+        collect_details = development and stream == "stderr"
+        read = pipe.readline if collect_details else pipe.read
+        read_size = _DIAGNOSTICS_LIMIT + len(_DIAGNOSTICS_FRAME) + 2 if collect_details else 4096
+        while chunk := read(read_size):
+            if collect_details:
+                ordinary, marker, payload = chunk.partition(_DIAGNOSTICS_FRAME)
+                if marker:
+                    # Reject a second or incomplete frame.
+                    if details_frame is None and payload.endswith(b"\n") and len(payload) <= _DIAGNOSTICS_LIMIT + 1:
+                        details_frame = payload[:-1]
+                    else:
+                        details_frame = b""
+                    chunk = ordinary
             totals[stream] += len(chunk)
             remaining = _OUTPUT_LIMIT - len(buffers[stream])
             if remaining:
@@ -254,4 +329,6 @@ def _run_tests(image: str, command: list[str], directory: Path, timeout_seconds:
                 reader.join()
     streams = {stream: data.decode("utf-8", errors="replace") for stream, data in buffers.items()}
     streams.update({f"{stream}_truncated": count > _OUTPUT_LIMIT for stream, count in totals.items()})
+    if details_frame is not None:
+        streams["failure_details_frame"] = details_frame
     return code, streams

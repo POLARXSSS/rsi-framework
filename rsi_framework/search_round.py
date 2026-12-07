@@ -33,12 +33,19 @@ class SearchRoundRunner:
         self, search: VersionTreeSearch, runtime: DockerStrategyRuntime, log: AttemptLog, *,
         experiment_id: str, scoring_cases: Iterable[TaskRequest], assess: _TaskAssessor,
         assessor_id: str, assess_effects: _Assessor | None = None,
+        development_assessor: tuple[str, _TaskAssessor] | None = None,
     ) -> None:
         _validate_experiment_id(experiment_id)
         if experiment_id is None:
             raise ValueError("Use a named development experiment.")
         if not isinstance(assessor_id, str) or not assessor_id.strip() or not callable(assess):
             raise ValueError("A round requires a callable task assessor and a stable assessor ID.")
+        development_id, development_assess = assessor_id, assess
+        if development_assessor is not None:
+            development_id, development_assess = development_assessor
+            if (not isinstance(development_id, str) or not development_id.strip()
+                    or development_id == assessor_id or not callable(development_assess)):
+                raise ValueError("A separate development assessor requires a callable and distinct stable ID.")
         if assess_effects is not None and not callable(assess_effects):
             raise TypeError("An effect assessor must be callable.")
         if search._store.directory.resolve() != runtime._store.directory.resolve():
@@ -53,6 +60,8 @@ class SearchRoundRunner:
         self._experiment_id = experiment_id
         self._assessor_id = assessor_id
         self._assess = assess
+        self._development_assessor_id = development_id
+        self._development_assess = development_assess
         self._assess_effects = assess_effects
         self._lock_path = search.path.with_name(f"{search.path.name}.round.lock")
         panel = [asdict(case) for case in cases]
@@ -60,6 +69,8 @@ class SearchRoundRunner:
             "log_path": str(log.path.resolve()), "experiment_id": experiment_id, "assessor_id": assessor_id,
             "assess_effects": assess_effects is not None, "scoring_cases": panel,
         }
+        if development_assessor is not None:
+            settings["development_assessor_id"] = development_id
         model = runtime._model_config()
         if model is not None:
             settings["model"] = model
@@ -151,7 +162,8 @@ class SearchRoundRunner:
         parent = self._search._store.load(step.parent_version_id)
         parent_run = self._runtime.run_task(
             parent.version, TaskRequest(**plan["development_task"]), self._log,
-            assess=self._assess, assessor_id=self._assessor_id, experiment_id=self._experiment_id,
+            assess=self._development_assess, assessor_id=self._development_assessor_id,
+            experiment_id=self._experiment_id,
             plan_id=plan["development_plan_id"],
         )
         attempt = self._runtime.improve_task(self._log, parent_run.run_id, plan_id=plan["improvement_plan_id"])
@@ -168,7 +180,7 @@ class SearchRoundRunner:
             return outcome
 
         verification = self._runtime.verify_task_candidate(
-            self._log, attempt.attempt_id, self._assess, assessor_id=self._assessor_id,
+            self._log, attempt.attempt_id, self._development_assess, assessor_id=self._development_assessor_id,
             assess_effects=self._assess_effects, plan_id=plan["verification_plan_id"],
         )
         child = self._search._store.load(child_id)

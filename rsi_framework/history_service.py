@@ -10,14 +10,15 @@ An unsuccessful proposal can still leave an attempt and diagnostic evidence.
 import base64
 import json
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from dataclasses import asdict
 
 from .attempt_log import AttemptLog, AttemptRecord, AttemptStatus, HistoryExchange, TaskRunRecord, _utc_now
-from .core import JsonValue
+from .core import JsonValue, MODEL_CONTEXT_BUDGET_ERROR
 from .effect_evidence import RecordedEffect
+from .model import _Chat
 from .replay import WorkerCall
-from .vllm_client import VLLMError
+from .vllm_client import VLLMContextBudgetError, VLLMError
 
 HISTORY_QUERY_LIMIT = 8
 _ROW_LIMIT = 20
@@ -65,27 +66,34 @@ class HistoryService:
         self._history_queries = 0
         self._model_queries = 0
         self._model_limit: int | None = 0
-        self._model_chat: Callable[[list, list | None], JsonValue] | None = None
+        self._model_chat: _Chat | None = None
+        self._model_response_limit = _RESPONSE_LIMIT
 
     def bind_environment(self, environment: Mapping[str, bytes]) -> None:
         """Expose the archived files of the version that will run in this channel."""
         self._environment = environment
 
-    def bind_model(self, chat: Callable[[list, list | None], JsonValue], max_calls: int | None) -> None:
+    def bind_model(self, chat: _Chat, max_calls: int | None, *, response_limit: int = _RESPONSE_LIMIT) -> None:
         self._model_chat = chat
         self._model_limit = max_calls
+        self._model_response_limit = response_limit
 
     def reply(self, request: dict[str, JsonValue]) -> bytes:
         sequence = request.get("id")
         next_sequence = self._sequence + 1
         method = request.get("method")
+        params = request.get("params")
         model_query = method == MODEL_METHOD and self._model_chat is not None
+        trajectory_page = (
+            self._task_run_id is None and method == "read_task_run" and isinstance(params, dict)
+            and params.get("field") in ("trajectory", "event")
+        )
         rejection = None
         if type(sequence) is not int or sequence != next_sequence:
             rejection = "History query IDs must increase by one."
         elif model_query and self._model_limit is not None and self._model_queries >= self._model_limit:
             rejection = f"The model call limit is {self._model_limit} per worker."
-        elif not model_query and self._history_queries >= HISTORY_QUERY_LIMIT:
+        elif not model_query and not trajectory_page and self._history_queries >= HISTORY_QUERY_LIMIT:
             rejection = f"The history query limit is {HISTORY_QUERY_LIMIT} per attempt."
         if rejection is not None:
             self._record(
@@ -95,14 +103,16 @@ class HistoryService:
         self._sequence = sequence
         if model_query:
             self._model_queries += 1
-        else:
+        elif not trajectory_page:
             self._history_queries += 1
         response = {"type": "history_response", "id": sequence}
         if model_query:
             response["started_at"] = _utc_now()
             self._record(HistoryExchange(sequence, request, {**response, "type": "model_pending"}))
         try:
-            response["value"] = self._read(method, request.get("params"))
+            response["value"] = self._read(method, params)
+        except VLLMContextBudgetError as exc:
+            response.update(error=str(exc), error_kind=MODEL_CONTEXT_BUDGET_ERROR, context_budget=exc.context_budget)
         except VLLMError as exc:
             response.update(error=str(exc), error_kind=MODEL_SERVICE_ERROR)
         except ValueError as exc:
@@ -113,9 +123,10 @@ class HistoryService:
         if len(encoded) > _RESPONSE_LIMIT and method == "get_attempt" and isinstance(detail, dict):
             response["value"] = _limited_detail(detail)
             encoded = _line(response)
-        if len(encoded) > _RESPONSE_LIMIT:
+        response_limit = self._model_response_limit if model_query else _RESPONSE_LIMIT
+        if len(encoded) > response_limit:
             response.pop("value", None)
-            response["error"] = f"The history response exceeds {_RESPONSE_LIMIT} bytes."
+            response["error"] = f"The history response exceeds {response_limit} bytes."
             encoded = _line(response)
         exchange = HistoryExchange(sequence, request, response)
         if model_query:
@@ -141,11 +152,21 @@ class HistoryService:
             raise ValueError("History query parameters must be an object.")
         if method == MODEL_METHOD and self._model_chat is not None:
             messages, tools = params.get("messages"), params.get("tools")
-            if params.keys() != {"messages", "tools"} or not isinstance(messages, list) or (
-                tools is not None and not isinstance(tools, list)
-            ):
+            if (params.keys() - {"messages", "tools", "max_tokens", "tool_choice"}
+                    or not {"messages", "tools"} <= params.keys()
+                    or not isinstance(messages, list) or (tools is not None and not isinstance(tools, list))):
                 raise ValueError("Model requests require messages and optional tools.")
-            return self._model_chat(messages, tools)
+            options = {}
+            if "max_tokens" in params:
+                max_tokens = params["max_tokens"]
+                if type(max_tokens) is not int or max_tokens < 1:
+                    raise ValueError("max_tokens must be a positive integer.")
+                options["max_tokens"] = max_tokens
+            if "tool_choice" in params:
+                if params["tool_choice"] != "required" or not tools:
+                    raise ValueError('tool_choice must be "required" with a nonempty tool list.')
+                options["tool_choice"] = "required"
+            return self._model_chat(messages, tools, **options)
         if method == "get_task_run" and self._task_id is not None:
             return self._get_task_run(params)
         if method == "read_task_run" and self._task_id is not None:
@@ -196,19 +217,33 @@ class HistoryService:
 
     def _read_task_run(self, params: dict[str, JsonValue]) -> dict[str, JsonValue] | None:
         field = params.get("field")
-        if params.keys() - {"run_id", "field", "offset", "limit"} or field not in (
-            "task", "observation", "assessment",
+        if params.keys() - {"run_id", "field", "offset", "limit", "event_id"} or field not in (
+            "task", "observation", "assessment", "trajectory", "event",
         ):
-            raise ValueError("Task run pages support task, observation or assessment.")
+            raise ValueError("Task run pages support task, observation, assessment, trajectory or event.")
+        if self._task_run_id is not None and field in ("trajectory", "event"):
+            raise ValueError("Trajectory pages are available to the improvement role.")
+        event_id = params.get("event_id")
+        if field == "event":
+            if type(event_id) is not int or not 1 <= event_id <= 2**63 - 1:
+                raise ValueError("An event page requires a positive event_id from the trajectory index.")
+        elif "event_id" in params:
+            raise ValueError("event_id is only accepted for event pages.")
         offset, limit = _page_bounds(params)
         run = self._visible_task_run(params.get("run_id"))
         if run is None:
             return None
-        value = getattr(run, field)
+        if field == "trajectory":
+            _, value = self._read_log.task_trajectory_index(run.run_id)
+        elif field == "event":
+            value = self._read_log.task_trajectory_event(run.run_id, event_id)
+        else:
+            value = getattr(run, field)
+            if value is not None:
+                value = value.to_dict() if field == "observation" else asdict(value)
         if value is None:
             return None
-        source = json.dumps(value.to_dict() if field == "observation" else asdict(value),
-                            ensure_ascii=False, allow_nan=False)
+        source = json.dumps(value, ensure_ascii=False, allow_nan=False)
         if offset > len(source):
             raise ValueError("Task run page offset exceeds the field length.")
         return _text_page(source, offset, limit, _TEXT_PAGE_BYTES)
@@ -459,6 +494,16 @@ def proposal_diagnostics(log: AttemptLog, record: AttemptRecord) -> dict[str, Js
             if isinstance(content, str):
                 reply["content_tail"] = content[-320:]
                 reply["content_chars"] = len(content)
+            tool_calls = message.get("tool_calls") if isinstance(message, dict) else None
+            if isinstance(tool_calls, list) and tool_calls:
+                reply["tool_call_count"] = len(tool_calls)
+                names = []
+                for invocation in tool_calls[:8]:
+                    function = invocation.get("function") if isinstance(invocation, dict) else None
+                    name = function.get("name") if isinstance(function, dict) else None
+                    if isinstance(name, str):
+                        names.append(name[:64])
+                reply["tool_names"] = names
         elif response.get("type") == "model_pending":
             reply["status"] = "pending"
         elif isinstance(response.get("error"), str):

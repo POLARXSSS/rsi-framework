@@ -12,7 +12,9 @@ from .attempt_log import AttemptLog
 from .docker_runtime import DockerStrategyRuntime
 from .effect_evidence import EffectAssessment, EffectVerdict
 from .git_store import GitVersionStore, StrategySource
-from .polyglot import POLYGLOT_ASSESSOR_ID, PolyglotDataset, PolyglotPythonAssessor
+from .polyglot import (
+    POLYGLOT_ASSESSOR_ID, POLYGLOT_DEVELOPMENT_ASSESSOR_ID, PolyglotDataset, PolyglotPythonAssessor,
+)
 from .polyglot_strategies import polyglot_strategies
 from .search import VersionTreeSearch
 from .search_round import SearchRoundRunner
@@ -79,7 +81,8 @@ def run_pilot(args: argparse.Namespace) -> dict:
     root = store.create_root(task, improvement, tools=starter_tools(), environment=_framework_environment())
     _write(directory / "manifest.json", {
         **manifest, "model": client.config(), "model_revision": args.model_revision, "worker_image": worker_image,
-        "assessor_id": POLYGLOT_ASSESSOR_ID, "worker_timeout": args.worker_timeout,
+        "assessor_id": POLYGLOT_ASSESSOR_ID, "development_assessor_id": POLYGLOT_DEVELOPMENT_ASSESSOR_ID,
+        "worker_timeout": args.worker_timeout,
         "model_calls_per_worker": 4, "root_version_id": root.version.version_id, "root_commit": root.commit,
         "root_environment_revision": root.version.environment_revision,
     })
@@ -115,6 +118,7 @@ def run_pilot(args: argparse.Namespace) -> dict:
     runner = SearchRoundRunner(
         search, model_runtime, log, experiment_id="poly-dev", scoring_cases=score_cases,
         assess=judge, assessor_id=POLYGLOT_ASSESSOR_ID, assess_effects=assess_effects,
+        development_assessor=(POLYGLOT_DEVELOPMENT_ASSESSOR_ID, judge.assess_development),
     )
     result = runner.run_next(development)
     attempt = log.get(result.attempt_id)
@@ -168,7 +172,7 @@ def main() -> None:
     parser.add_argument("--development", required=True)
     parser.add_argument("--score", nargs="+", required=True)
     parser.add_argument("--holdout", nargs="*", default=[])
-    parser.add_argument("--max-tokens", type=int, default=16_384,
+    parser.add_argument("--max-tokens", type=int, default=32_768,
                         help="Maximum generated tokens per model reply (default: %(default)s).")
     parser.add_argument("--model-timeout", type=int, default=600,
                         help="HTTP timeout in seconds per vLLM request (default: %(default)s).")

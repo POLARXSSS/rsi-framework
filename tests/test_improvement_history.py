@@ -15,6 +15,7 @@ from rsi_framework.git_store import GitVersionStore, StrategySource
 from rsi_framework.history_service import HistoryService
 from rsi_framework.polyglot_strategies import polyglot_strategies
 from rsi_framework.starter_tools import starter_tools
+from test_polyglot_source_access import _native_reply
 
 
 _IMAGE = os.environ.get("RSI_TEST_WORKER_IMAGE")
@@ -57,18 +58,16 @@ class _Model:
     def config(self):
         return {"model": "diagnostic-fixture"}
 
-    def chat(self, messages, *, tools=None):
+    def chat(self, messages, *, tools=None, tool_choice=None):
         self.calls.append(messages)
         replies = (
-            json.dumps({"action": "editor", "arguments": {"command": "view", "path": "environment/large.txt"}}),
-            _BAD_REPLY,
-            '{"action":"skip"}',
+            _native_reply({"action": "editor", "arguments": {"command": "view", "path": "environment/large.txt"}},
+                          "view"),
+            {"message": {"role": "assistant", "content": _BAD_REPLY}, "finish_reason": "stop"},
+            _native_reply({"action": "skip"}, "skip"),
         )
-        return {
-            "message": {"role": "assistant", "content": replies[len(self.calls) - 1]},
-            "finish_reason": "stop",
-            "usage": {"completion_tokens": 7},
-        }
+        return {**replies[len(self.calls) - 1], "usage": {"completion_tokens": 7}}
+
 
 
 @unittest.skipUnless(_IMAGE, "Set RSI_TEST_WORKER_IMAGE to the model-enabled Docker worker image.")
@@ -78,13 +77,19 @@ class ImprovementHistoryWorkerTests(unittest.TestCase):
             directory = Path(temporary)
             store = GitVersionStore.initialize(directory / "versions.git")
             _, improver = polyglot_strategies(improve_calls=None)
+            pages = (_FILE_CONTENT + "\n") * 9
             root = store.create_root(StrategySource("task", "def solve(value): return value\n"), improver,
-                                     tools=starter_tools())
+                                     tools=starter_tools(), environment={"large.txt": pages.encode("utf-8")})
             log = AttemptLog(directory / "attempts.sqlite3")
             model = Mock()
             model.config.return_value = {"model": "unlimited-fixture"}
-            invalid_reply = {"message": {"content": "x" * 4000}}
-            model.chat.side_effect = [invalid_reply] * 9 + [{"message": {"content": '{"action":"skip"}'}}]
+            views = [
+                _native_reply({"action": "editor", "arguments": {
+                    "command": "view", "path": "environment/large.txt", "view_range": [start, start + 2],
+                }}, f"read_{index}")
+                for index, start in enumerate(range(1, 28, 3))
+            ]
+            model.chat.side_effect = [*views, _native_reply({"action": "skip"}, "skip")]
             runtime = DockerStrategyRuntime(store, image=_IMAGE, timeout_seconds=30, model=model, max_model_calls=None)
             run = runtime.run_task(root.version, TaskRequest("fixture", "Echo the input", 1), log)
 

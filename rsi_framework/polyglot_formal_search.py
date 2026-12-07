@@ -15,10 +15,12 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from .attempt_log import AttemptLog, TaskRunRecord
 from .core import ExpectedEffect
-from .docker_runtime import DockerStrategyRuntime
+from .docker_runtime import DockerStrategyRuntime, _TaskAssessor
 from .effect_evidence import EffectAssessment, EffectVerdict, TaskObservation
 from .git_store import ArchivedVersion, GitVersionStore
-from .polyglot import POLYGLOT_ASSESSOR_ID, PolyglotDataset, PolyglotPythonAssessor
+from .polyglot import (
+    POLYGLOT_ASSESSOR_ID, POLYGLOT_DEVELOPMENT_ASSESSOR_ID, PolyglotDataset, PolyglotPythonAssessor,
+)
 from .polyglot_pilot import _framework_environment
 from .polyglot_strategies import polyglot_strategies
 from .recovery import RecoveryStore, _claim_file
@@ -38,7 +40,7 @@ _POLYGLOT_PASS_EFFECT = ExpectedEffect(
 def run_search(
     directory: Path, dataset: PolyglotDataset, model: VLLMClient, *, image: str,
     development_schedule: tuple[str, ...], scoring: tuple[str, ...], max_rounds: int = 20,
-    checkpoints: tuple[int, ...] = (0, 5, 10, 15, 20), worker_timeout: int = 600,
+    checkpoints: tuple[int, ...] = (0, 5, 10, 15, 20), worker_timeout: int | None = 600,
     max_model_calls: int | None = 4, search_budget_seconds: int = 86400,
     runtime_factory: Callable[..., DockerStrategyRuntime] | None = None,
     assessor: PolyglotPythonAssessor | None = None,
@@ -74,8 +76,18 @@ def run_search(
         "assessor_id": POLYGLOT_ASSESSOR_ID,
         "search_policy": asdict(policy),
     }
+    judge = assessor if assessor is not None else PolyglotPythonAssessor(dataset)
     with _claim_file(directory / "formal-search.lock", "Formal search"):
-        _freeze_config(directory / "search-config.json", config)
+        config_path = directory / "search-config.json"
+        assess_development = getattr(judge, "assess_development", None)
+        development_assessor = None
+        # A previously frozen lineage keeps the assessment mode it started with.
+        if callable(assess_development) and (
+            not config_path.exists() or "development_assessor_id" in _read_json(config_path)
+        ):
+            development_assessor = (POLYGLOT_DEVELOPMENT_ASSESSOR_ID, assess_development)
+            config["development_assessor_id"] = POLYGLOT_DEVELOPMENT_ASSESSOR_ID
+        _freeze_config(config_path, config)
         frozen = directory / "checkpoints.json"
         if frozen.exists():
             return _read_json(frozen)
@@ -96,15 +108,15 @@ def run_search(
             _write_json(root_file, {"root_version_id": root.version.version_id, "root_commit": root.commit})
         return _run_search(
             directory, dataset, model, config, policy, store, root,
-            runtime_factory or DockerStrategyRuntime,
-            assessor if assessor is not None else PolyglotPythonAssessor(dataset),
+            runtime_factory or DockerStrategyRuntime, judge, development_assessor,
         )
 
 
 def _run_search(
     directory: Path, dataset: PolyglotDataset, model: VLLMClient, config: dict,
     policy: SearchPolicy, store: GitVersionStore, root: ArchivedVersion,
-    runtime_factory: Callable[..., DockerStrategyRuntime], assessor: PolyglotPythonAssessor,
+    runtime_factory: Callable[..., DockerStrategyRuntime], assessor: _TaskAssessor,
+    development_assessor: tuple[str, _TaskAssessor] | None,
 ) -> dict:
     log = AttemptLog(directory / "attempts.sqlite3")
     runtime = runtime_factory(
@@ -156,6 +168,7 @@ def _run_search(
                 search, runtime, log, experiment_id=_DEVELOPMENT_EXPERIMENT,
                 scoring_cases=(dataset.task(case) for case in scoring), assess=assessor,
                 assessor_id=POLYGLOT_ASSESSOR_ID, assess_effects=_effect_assessor(search, log),
+                development_assessor=development_assessor,
             )
             rounds = save_progress("search")
             for index in range(len(rounds), len(schedule)):
@@ -275,6 +288,7 @@ def _settled_rounds(
             "attempt_id": attempt.attempt_id,
             "attempt_status": attempt.status.value,
             "attempt_duration_ms": attempt.duration_ms,
+            "attempt_error_type": attempt.error_type,
             "attempt_error": attempt.error_message,
             "fatal_parent": item.fatal_parent,
             "decision": (attempt.proposal or {}).get("decision"),

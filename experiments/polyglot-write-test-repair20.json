@@ -1,0 +1,180 @@
+{
+  "schema_version": 1,
+  "experiment": "polyglot-write-test-repair20",
+  "frozen": {
+    "experiment_sha256": "70b796686c055e0f4e4a6219d76d8f0378b693926d61050a8658a34bdf189c95",
+    "framework_manifest_sha256": "aa937db468abde7dd450edd2e2091ce893a7521b5b6b724d819aafe68a6ff3f9"
+  },
+  "parameters": {
+    "benchmark": {
+      "dataset": "Aider Polyglot",
+      "revision": "7e0611e77b54e2dea774cdc0aa00cf9f7ed6144f",
+      "archive_sha256": "98c528e991135c82ff309d297e140dd3f648b9e466785f58d251cf2ef8496203",
+      "archive_url": "https://github.com/Aider-AI/polyglot-benchmark/archive/7e0611e77b54e2dea774cdc0aa00cf9f7ed6144f.zip",
+      "total_available": 225,
+      "splits": {
+        "development": [
+          "python__dominoes",
+          "python__proverb",
+          "python__transpose",
+          "python__food-chain",
+          "python__bowling",
+          "python__zebra-puzzle",
+          "python__scale-generator",
+          "python__robot-name",
+          "python__beer-song",
+          "python__variable-length-quantity"
+        ],
+        "scoring": [
+          "python__two-bucket",
+          "python__go-counting",
+          "python__grade-school",
+          "python__grep",
+          "python__dot-dsl",
+          "python__simple-linked-list",
+          "python__phone-number",
+          "python__poker"
+        ],
+        "holdout": [
+          "python__wordy",
+          "python__forth",
+          "python__book-store",
+          "python__pig-latin",
+          "python__bottle-song",
+          "python__connect",
+          "python__pov",
+          "python__paasio",
+          "python__hangman",
+          "python__rest-api",
+          "python__tree-building",
+          "python__zipper",
+          "python__react",
+          "python__list-ops",
+          "python__sgf-parsing",
+          "python__affine-cipher"
+        ]
+      }
+    },
+    "split_seed": 20261205,
+    "model": "Qwen3.5-9B",
+    "model_revision": "460979c3d11864dd16408d860ac930a360a2fac2",
+    "worker_image": "sha256:88fab24ab456449119ed414c3c0c9255f344f853958838f1c850fd0bba3009a5",
+    "assessor_images": {
+      "dgm-a565fd2-polyglot.eval.x86_64.python__dominoes:latest": "sha256:ca470b10aca68ceb48fea1972ede6c55e2fcac249d691b5eb8ff99a2ad6203ae",
+      "dgm-a565fd2-polyglot.eval.x86_64.python__proverb:latest": "sha256:f9bf189bb9ed9db56efb46417642fb1ed05e1e37c6fc87d956c1b7a25af7150a",
+      "dgm-a565fd2-polyglot.eval.x86_64.python__transpose:latest": "sha256:9a48cf71e68d150109d16fd4dcf6bcabbf6167e348793ef77a24ce804fcf2ba6",
+      "dgm-a565fd2-polyglot.eval.x86_64.python__food-chain:latest": "sha256:abee45ead5e6b73eec954ff5dc6049fa82cafe964e639533a4aac621c5027135",
+      "dgm-a565fd2-polyglot.eval.x86_64.python__bowling:latest": "sha256:fe0012e2179a89c75bedba80f61610e840b7de41033cd4860c9de4caf7c96de3",
+      "dgm-a565fd2-polyglot.eval.x86_64.python__zebra-puzzle:latest": "sha256:60c261131d48b6e843f56307e9ab4cbc17c7c96ff164c1a27051d75c0d40495e",
+      "dgm-a565fd2-polyglot.eval.x86_64.python__scale-generator:latest": "sha256:77c301461c972ecf13d99c93783b5a992323d40e36b55749c661f47f0d1c6d61",
+      "dgm-a565fd2-polyglot.eval.x86_64.python__robot-name:latest": "sha256:cc47f4f6399964a08bc709a191a69c27f393436b2243000c04035c4aa777ae1e",
+      "dgm-a565fd2-polyglot.eval.x86_64.python__beer-song:latest": "sha256:7b2b6c218c187401232a0b27049cf640ed70c9b424675937edce3627fefe2d0d",
+      "dgm-a565fd2-polyglot.eval.x86_64.python__variable-length-quantity:latest": "sha256:0be2b0825955fc92c2ee25ad16a1426fb4aa8be7e47474ba11705c7be7830c6d",
+      "dgm-a565fd2-polyglot.eval.x86_64.python__two-bucket:latest": "sha256:0f6a69e74b2af82269acda6e012e983e23db2c7e1997352942ce1a8fad0b0d59",
+      "dgm-a565fd2-polyglot.eval.x86_64.python__go-counting:latest": "sha256:760f96d02d44b33041babca8ca8352df95c12f0f4c8e2cbf77030c216acbcfd4",
+      "dgm-a565fd2-polyglot.eval.x86_64.python__grade-school:latest": "sha256:feaf89bedcb76f2e080f5d3d9d1c2ea61289059fba4cadcc44c812642eb3f5c5",
+      "dgm-a565fd2-polyglot.eval.x86_64.python__grep:latest": "sha256:5790c9f02088de7f0f7e8fb99231aeca31650d3ee29ac69d1bf80030d7e45bf4",
+      "dgm-a565fd2-polyglot.eval.x86_64.python__dot-dsl:latest": "sha256:74b9ee607a5209bbd4de94bbff46561253f249aa67867957220323bb6229a92b",
+      "dgm-a565fd2-polyglot.eval.x86_64.python__simple-linked-list:latest": "sha256:96064c9679cbead31f4334265ea2541ba8bec3e63de9ed593e5eed92e01e5e92",
+      "dgm-a565fd2-polyglot.eval.x86_64.python__phone-number:latest": "sha256:bd8e82096579a3276c200e0b76da33809d8a3258a325b52202d59c63b006fff6",
+      "dgm-a565fd2-polyglot.eval.x86_64.python__poker:latest": "sha256:150ef77e5973f4fc8108bbbed8fa3c99ab25d59c3429798b6f9623298c906b6b",
+      "dgm-a565fd2-polyglot.eval.x86_64.python__wordy:latest": "sha256:c94292767a2b7dd8d3a4f4108c853fa35bea81fe8318ec626d32e5cc28a6f37f",
+      "dgm-a565fd2-polyglot.eval.x86_64.python__forth:latest": "sha256:9836253e78be75e5799b8f2104358b26fceb70bf6e1f6626bbee286aaa7fc5ae",
+      "dgm-a565fd2-polyglot.eval.x86_64.python__book-store:latest": "sha256:49664e77b3160465d384a0eccf02bbf1b3fd29bc5987ab2dbf66dcdd17391904",
+      "dgm-a565fd2-polyglot.eval.x86_64.python__pig-latin:latest": "sha256:e5ef91c7c12520dbb7d067da6b54cd5d038d40c26bb7541bd18b7ddef84d6d48",
+      "dgm-a565fd2-polyglot.eval.x86_64.python__bottle-song:latest": "sha256:0218ac65be7870fd9372ae4cc943ef223365de7923668d5c85f2127a812563c9",
+      "dgm-a565fd2-polyglot.eval.x86_64.python__connect:latest": "sha256:855062618d0760c113ac5184c2a1dcf3e687691a5f2cb1679b06e444a5b83558",
+      "dgm-a565fd2-polyglot.eval.x86_64.python__pov:latest": "sha256:0bd29da41fb6bf35572211dc2ac63973df477825ddec81362d5f3a0e73414bea",
+      "dgm-a565fd2-polyglot.eval.x86_64.python__paasio:latest": "sha256:ee0746b29ffc382b3d717ec24183e53066cc3863e36360ef44454c297ea0b14f",
+      "dgm-a565fd2-polyglot.eval.x86_64.python__hangman:latest": "sha256:fc38d148ecdf2991561388971e0931e4777585f09c88e9afe9710893322140de",
+      "dgm-a565fd2-polyglot.eval.x86_64.python__rest-api:latest": "sha256:8735a691101779d63ef03207690c9b1e04ad460fdd39e427e18a364323229e68",
+      "dgm-a565fd2-polyglot.eval.x86_64.python__tree-building:latest": "sha256:13209b0ae9befb3ac502b3b9ca58cd3cf24a6aac9a608ee8ea2e07f7ca852638",
+      "dgm-a565fd2-polyglot.eval.x86_64.python__zipper:latest": "sha256:d70b5faead39061fddb1c64f9f986c1dd654b297acf2e10e08d6cc1ce2c354dd",
+      "dgm-a565fd2-polyglot.eval.x86_64.python__react:latest": "sha256:66b616e6d96cf39a2bd0690bd3aaa832e3ca82439f01c07aac9e629109f99638",
+      "dgm-a565fd2-polyglot.eval.x86_64.python__list-ops:latest": "sha256:34c237c839b5bb5e8a0afb52e2ba972ec12a837d0ba9a91e54bcdf992bfccfb7",
+      "dgm-a565fd2-polyglot.eval.x86_64.python__sgf-parsing:latest": "sha256:f0edc53e93e4bb0c57b23d12b8adba5f585aadb59b28e7d851f6465901f90b97",
+      "dgm-a565fd2-polyglot.eval.x86_64.python__affine-cipher:latest": "sha256:598ae9cca920322984c51d4d66cd621bdf61d83d5e84d42867a5785be654f2fc"
+    },
+    "context_window": 262144,
+    "temperature": 0.0,
+    "enable_thinking": false,
+    "max_tokens": 32768,
+    "model_context_budget": {
+      "min_completion_tokens": 4096,
+      "context_margin": 256
+    },
+    "worker_timeout": null,
+    "model_timeout": null,
+    "max_model_calls": null,
+    "assessor_timeout": 20,
+    "checkpoints": [
+      0,
+      5,
+      10,
+      15,
+      20
+    ],
+    "search_budget_seconds": 86400,
+    "max_rounds": 20,
+    "search_policy": {
+      "exploration_weight": 0.2,
+      "exploration_interval": 4,
+      "root_attempts": 2
+    },
+    "lineages": {
+      "29": {
+        "development_schedule": [
+          "python__food-chain",
+          "python__variable-length-quantity",
+          "python__robot-name",
+          "python__dominoes",
+          "python__transpose",
+          "python__scale-generator",
+          "python__bowling",
+          "python__zebra-puzzle",
+          "python__proverb",
+          "python__beer-song",
+          "python__transpose",
+          "python__zebra-puzzle",
+          "python__bowling",
+          "python__proverb",
+          "python__food-chain",
+          "python__beer-song",
+          "python__robot-name",
+          "python__dominoes",
+          "python__variable-length-quantity",
+          "python__scale-generator"
+        ]
+      }
+    }
+  },
+  "solver": {
+    "workspace_max_model_calls": 12
+  },
+  "slurm": {
+    "phases": [
+      "search",
+      "freeze"
+    ],
+    "search": {
+      "job_id": 977,
+      "gpus": 1,
+      "cpus": 8,
+      "memory_gib": 46,
+      "wall_time": "1-02:00:00"
+    },
+    "freeze": {
+      "job_id": 978,
+      "after_success_of": 977,
+      "cpus": 1,
+      "memory_gib": 2,
+      "wall_time": "00:30:00"
+    }
+  },
+  "observed": {
+    "checked_at": "2026-12-07T21:13:09+08:00",
+    "search_state": "PENDING",
+    "freeze_state": "PENDING",
+    "completed_rounds": 0
+  }
+}

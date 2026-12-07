@@ -8,17 +8,37 @@ from .effect_evidence import EffectVerdict
 from .history_service import HISTORY_QUERY_LIMIT, proposal_diagnostics
 from .replay import ordered_json
 
+_HISTORY_ID = {"type": "string", "pattern": "^[0-9a-f]{32}$"}
+_HISTORY_PAGE = {
+    "offset": {"type": "integer", "minimum": 0, "description": "Character offset. Defaults to 0."},
+    "limit": {"type": "integer", "minimum": 1, "maximum": 128 * 1024,
+              "description": "Maximum characters to read. Continue at the returned next_offset."},
+}
 _HISTORY_READ = {
     "name": "get_task_run", "interface": "history", "description": "Read a completed run of this task.",
-    "parameters": {"type": "object", "properties": {"run_id": {"type": "string"}}, "required": ["run_id"]},
+    "parameters": {"type": "object", "additionalProperties": False,
+                   "properties": {"run_id": _HISTORY_ID}, "required": ["run_id"]},
 }
 _HISTORY_PAGES = {
     "name": "read_task_run", "interface": "history", "description": "Page through a task run's evidence.",
     "parameters": {
-        "type": "object", "required": ["run_id", "field"],
+        "type": "object", "additionalProperties": False, "required": ["run_id", "field"],
         "properties": {
-            "run_id": {"type": "string"}, "field": {"enum": ["task", "observation", "assessment"]},
-            "offset": {"type": "integer"}, "limit": {"type": "integer"},
+            "run_id": _HISTORY_ID, "field": {"type": "string", "enum": ["task", "observation", "assessment"]},
+            **_HISTORY_PAGE,
+        },
+    },
+}
+_TASK_TRAJECTORY_PAGES = {
+    **_HISTORY_PAGES,
+    "description": "Page through task evidence or the ordered trajectory. Use event_id to read an indexed event.",
+    "parameters": {
+        **_HISTORY_PAGES["parameters"],
+        "properties": {
+            **_HISTORY_PAGES["parameters"]["properties"],
+            "field": {"type": "string", "enum": ["task", "observation", "assessment", "trajectory", "event"]},
+            "event_id": {"type": "integer", "minimum": 1,
+                         "description": "Required for an event page. Obtain it from the trajectory index."},
         },
     },
 }
@@ -26,7 +46,7 @@ _HISTORY_PAGES = {
 
 def task_work_order(
     log: AttemptLog, task: TaskRequest, *, experiment_id: str | None, version_id: str,
-    image_id: str, profile: str, timeout_seconds: float, max_output_bytes: int,
+    image_id: str, profile: str, timeout_seconds: float | None, max_output_bytes: int,
     assessor_id: str | None, tools: list[dict[str, JsonValue]],
 ) -> TaskWorkOrder:
     exact = log.list_task_runs(task.task_id, experiment_id=experiment_id, case_key=task.case_key, limit=1)
@@ -68,7 +88,7 @@ def task_work_order(
 
 def improvement_work_order(
     log: AttemptLog, run: TaskRunRecord, tools: list[dict[str, JsonValue]], *, environment_available: bool,
-    timeout_seconds: float, max_output_bytes: int,
+    timeout_seconds: float | None, max_output_bytes: int,
 ) -> ImprovementWorkOrder:
     task_order = task_work_order(
         log, run.task, experiment_id=run.experiment_id, version_id=run.version_id, image_id=run.image_id,
@@ -88,6 +108,9 @@ def improvement_work_order(
     ]
     if reply_diagnostics:
         feedback["reply_diagnostics"] = reply_diagnostics
+    event_count, recent_events = log.task_trajectory_index(run.run_id, recent_limit=5)
+    if event_count:
+        feedback["trajectory"] = {"event_count": event_count, "recent": recent_events}
     previous = log.list_task_improvements(run.task.task_id, experiment_id=run.experiment_id)
     baselines = log.task_regression_baselines(run.task, experiment_id=run.experiment_id)
     query_tools = [
@@ -99,10 +122,10 @@ def improvement_work_order(
         "name": "read_attempt_evidence", "interface": "history",
         "description": "Page through model replies or tool events from a finished proposal in this experiment.",
         "parameters": {
-            "type": "object", "required": ["attempt_id", "field"],
+            "type": "object", "additionalProperties": False, "required": ["attempt_id", "field"],
             "properties": {
-                "attempt_id": {"type": "string"}, "field": {"enum": ["model", "tools"]},
-                "offset": {"type": "integer"}, "limit": {"type": "integer"},
+                "attempt_id": _HISTORY_ID, "field": {"type": "string", "enum": ["model", "tools"]},
+                **_HISTORY_PAGE,
             },
         },
     })
@@ -112,7 +135,7 @@ def improvement_work_order(
         run.task, feedback, task_order.progress, task_order.materials,
         tuple(_previous_improvement(log, attempt) for attempt in previous),
         tuple(_reference(baseline, run.task) for baseline in baselines),
-        (*task_order.tools, *query_tools),
+        (*tools, _HISTORY_READ, _TASK_TRAJECTORY_PAGES, *query_tools),
         experiment_id=run.experiment_id,
         limits=_limits(timeout_seconds, max_output_bytes),
     )
@@ -136,7 +159,7 @@ def _passed(run: TaskRunRecord) -> bool:
     return run.observation.error is None and run.assessment is not None and run.assessment.verdict == EffectVerdict.MET
 
 
-def _limits(timeout_seconds: float, max_output_bytes: int) -> dict[str, JsonValue]:
+def _limits(timeout_seconds: float | None, max_output_bytes: int) -> dict[str, JsonValue]:
     return {"timeout_seconds": timeout_seconds, "max_output_bytes": max_output_bytes,
             "history_calls": HISTORY_QUERY_LIMIT}
 

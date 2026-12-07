@@ -6,9 +6,14 @@ campaign="$2"
 
 if [[ "$phase" == submit ]]; then
     archive="$3"
-    serve="$4"
-    checkpoint="$5"
     project=$(cd "$(dirname "$0")" && pwd)
+    if [[ "$#" -eq 4 ]]; then
+        serve="$project/serve_qwen35_9b_5090.sh"
+        checkpoint="$4"
+    else
+        serve="$4"
+        checkpoint="$5"
+    fi
     mkdir -- "$campaign"
     campaign=$(cd "$campaign" && pwd)
     cp -a -- "$project/rsi_framework" "$project/formal_polyglot.py" "$campaign/"
@@ -90,6 +95,7 @@ data = json.load(open(sys.argv[1]))
 endpoint = data["lineages"][sys.argv[2]]["endpoint"]
 print(endpoint)
 print(urlsplit(endpoint).port)
+print(data["context_window"])
 PY
 )
 endpoint="${service[0]}"
@@ -97,7 +103,7 @@ port="${service[1]}"
 printf '%s\n' "${CUDA_VISIBLE_DEVICES:?Slurm did not assign a GPU}" > "$campaign/$label.gpu"
 nvidia-smi --query-gpu=index,name,memory.total,driver_version --format=csv > "$campaign/$label.devices.csv"
 started=$(date -Is)
-bash "$campaign/serve.sh" "$port" >> "$campaign/$label.vllm.log" 2>&1 &
+RSI_CONTEXT_WINDOW="${service[2]}" bash "$campaign/serve.sh" "$port" >> "$campaign/$label.vllm.log" 2>&1 &
 server_pid=$!
 ready=""
 for attempt in $(seq 1 150); do

@@ -12,18 +12,24 @@ from .core import (
     AgentVersion,
     CaseFeedback,
     FATAL_IMPROVER_ERROR,
+    IMPROVER_STALLED_NO_NEW_EVIDENCE,
     HistoryQueryError,
+    ImproverStalledNoNewEvidence,
     ImprovementContext,
     ImprovementWorkOrder,
     JsonValue,
+    MODEL_CONTEXT_BUDGET_ERROR,
+    ModelContextBudgetError,
     ParentStrategySources,
     PatchProposal,
     Proposal,
     StrategyRef,
+    TASK_MODEL_RESPONSE_BYTES,
     TaskRequest,
     TaskWorkOrder,
 )
 from .model import _install_model
+from .task_workspace import install_task_workspace, record_task_return
 from .tracing import _capture_steps
 from .tools import _install_tools
 from .workspace import _install_workspace
@@ -32,10 +38,11 @@ _RESPONSE_LIMIT = 128 * 1024
 
 
 class _HistoryClient:
-    def __init__(self, reader: BinaryIO, writer: BinaryIO) -> None:
+    def __init__(self, reader: BinaryIO, writer: BinaryIO, *, task_workspace: bool = False) -> None:
         self._reader = reader
         self._writer = writer
         self._sequence = 0
+        self._model_response_limit = TASK_MODEL_RESPONSE_BYTES if task_workspace else _RESPONSE_LIMIT
 
     def list_attempts(
         self,
@@ -56,8 +63,12 @@ class _HistoryClient:
 
     def read_task_run(
         self, run_id: str, *, field: str, offset: int = 0, limit: int = 128 * 1024,
+        event_id: int | None = None,
     ) -> dict[str, JsonValue] | None:
-        return self._query("read_task_run", {"run_id": run_id, "field": field, "offset": offset, "limit": limit})
+        params = {"run_id": run_id, "field": field, "offset": offset, "limit": limit}
+        if event_id is not None:
+            params["event_id"] = event_id
+        return self._query("read_task_run", params)
 
     def list_experiences(
         self,
@@ -124,23 +135,34 @@ class _HistoryClient:
     ) -> dict[str, JsonValue]:
         return self._query("read_environment_file", {"path": path, "offset": offset, "limit": limit})
 
-    def chat(self, messages: list[dict[str, JsonValue]], tools: list[dict[str, JsonValue]] | None) -> JsonValue:
-        return self._query("model_chat", {"messages": messages, "tools": tools})
+    def chat(
+        self, messages: list[dict[str, JsonValue]], tools: list[dict[str, JsonValue]] | None, *,
+        max_tokens: int | None = None, tool_choice: str | None = None,
+    ) -> JsonValue:
+        params: dict[str, JsonValue] = {"messages": messages, "tools": tools}
+        if max_tokens is not None:
+            params["max_tokens"] = max_tokens
+        if tool_choice is not None:
+            params["tool_choice"] = tool_choice
+        return self._query("model_chat", params)
 
     def _query(self, method: str, params: dict[str, JsonValue]) -> JsonValue:
         self._sequence += 1
         _write_json(self._writer, {
             "type": "history_query", "id": self._sequence, "method": method, "params": params,
         })
-        line = self._reader.readline(_RESPONSE_LIMIT + 1)
+        limit = self._model_response_limit if method == "model_chat" else _RESPONSE_LIMIT
+        line = self._reader.readline(limit + 1)
         if not line:
             raise HistoryQueryError("The host closed the history channel.")
-        if len(line) > _RESPONSE_LIMIT or not line.endswith(b"\n"):
+        if len(line) > limit or not line.endswith(b"\n"):
             raise HistoryQueryError("The host returned an oversized or incomplete history response.")
         response = json.loads(line)
         if response.get("type") != "history_response" or response.get("id") != self._sequence:
             raise HistoryQueryError("The host returned a mismatched history response.")
         if "error" in response:
+            if method == "model_chat" and response.get("error_kind") == MODEL_CONTEXT_BUDGET_ERROR:
+                raise ModelContextBudgetError(response["error"])
             raise HistoryQueryError(response["error"])
         return response["value"]
 
@@ -188,6 +210,8 @@ def _run_improver(module: ModuleType, request: dict, history: _HistoryClient | N
         if result["decision"] is None:
             result.pop("decision")
         return result
+    except ImproverStalledNoNewEvidence as exc:
+        return {IMPROVER_STALLED_NO_NEW_EVIDENCE: str(exc)}
     except (HistoryQueryError, OSError, MemoryError):
         raise
     except (Exception, SystemExit) as exc:
@@ -202,18 +226,32 @@ def main() -> None:
     operation = request["operation"]
     if operation not in ("solve", "propose"):
         raise ValueError(f"Unknown strategy operation: {operation!r}")
-    history = _HistoryClient(reader, writer) if request.get("history_protocol") == 1 else None
+    task_workspace = request.get("task_workspace_protocol") == 1
+    history = (_HistoryClient(reader, writer, task_workspace=task_workspace)
+               if request.get("history_protocol") == 1 else None)
     trace_enabled = request.get("trace_protocol") == 1
     tool_events_enabled = request.get("tool_event_protocol") == 1
+    task_files = None
+    task_output_limit = 0
+    if task_workspace:
+        if operation != "solve":
+            raise ValueError("Only a task run can request a task workspace.")
+        order = request["task_work_order"]
+        task_files = order["task"]["task_input"]["files"]
+        task_output_limit = order["limits"]["max_output_bytes"]
 
     def record_tool_event(event: dict[str, JsonValue]) -> None:
         _write_json(writer, event)
+
+    def record_trajectory(kind: str, payload: dict[str, JsonValue]) -> None:
+        _write_json(writer, {"type": "task_trajectory", "kind": kind, "payload": payload})
 
     module = ModuleType("rsi_candidate")
     sys.modules[module.__name__] = module
     with (redirect_stdout(sys.stderr), _capture_steps(writer if trace_enabled else None),
           _install_model(history.chat if history is not None and request.get("model") is not None else None),
           _install_workspace(request.get("workspace_v1")),
+          install_task_workspace(task_files, record_trajectory, task_output_limit),
           _install_tools(request.get("tools", []), record_tool_events=record_tool_event if tool_events_enabled else None)):
         if operation == "solve":
             exec(compile(request["source"], "<candidate.solve>", "exec"), module.__dict__)
@@ -224,6 +262,7 @@ def main() -> None:
                 ))
             else:
                 result = module.solve(order["task"]["task_input"] if order is not None else request["input"])
+            record_task_return(result)
         else:
             result = _run_improver(module, request, history)
     if history is not None or trace_enabled or tool_events_enabled:

@@ -8,6 +8,7 @@ from http.client import HTTPException
 from ipaddress import ip_address
 import json
 import math
+from typing import Literal
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
@@ -17,6 +18,30 @@ from .core import JsonValue
 
 class VLLMError(RuntimeError):
     """A vLLM request failed or produced an invalid response."""
+
+
+class VLLMContextBudgetError(VLLMError):
+    """The prompt leaves insufficient room for the required generation."""
+
+    def __init__(self, prompt_tokens: int, context_window: int, min_completion_tokens: int,
+                 context_margin: int) -> None:
+        self.prompt_tokens = prompt_tokens
+        self.context_window = context_window
+        self.min_completion_tokens = min_completion_tokens
+        self.context_margin = context_margin
+        self.available_completion_tokens = context_window - prompt_tokens - context_margin
+        self.context_budget = {
+            "prompt_tokens": prompt_tokens,
+            "context_window": context_window,
+            "min_completion_tokens": min_completion_tokens,
+            "context_margin": context_margin,
+            "available_completion_tokens": self.available_completion_tokens,
+        }
+        input_budget = context_window - min_completion_tokens - context_margin
+        super().__init__(
+            f"vLLM prompt has {prompt_tokens} tokens. Reduce it to {input_budget} tokens or fewer "
+            f"to reserve {min_completion_tokens} output tokens and a {context_margin}-token margin."
+        )
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -49,21 +74,24 @@ class VLLMClient:
     _response_limit = 4 * 1024 * 1024
 
     def __init__(
-        self, base_url: str, model: str, *, timeout_seconds: float = 60, max_tokens: int = 2048,
+        self, base_url: str, model: str, *, timeout_seconds: float | None = 60, max_tokens: int = 2048,
         temperature: float = 0.0, top_p: float | None = None, seed: int | None = None,
         chat_template_kwargs: dict[str, JsonValue] | None = None, api_key: str | None = None,
-        model_revision: str | None = None,
+        model_revision: str | None = None, context_window: int | None = None,
+        min_completion_tokens: int = 4096, context_margin: int = 256,
     ) -> None:
         self.base_url = _local_base_url(base_url)
         if not isinstance(model, str) or not model.strip() or model != model.strip():
             raise ValueError("An explicit served vLLM model ID is required.")
-        if (type(timeout_seconds) not in (int, float) or not 0 < timeout_seconds < math.inf
-                or type(max_tokens) is not int or max_tokens < 1):
-            raise ValueError("Set positive vLLM timeout_seconds and max_tokens.")
-        try:
-            timeout_seconds = float(timeout_seconds)
-        except OverflowError:
-            raise ValueError("vLLM timeout_seconds must be a finite number.") from None
+        if timeout_seconds is not None:
+            if type(timeout_seconds) not in (int, float) or not 0 < timeout_seconds < math.inf:
+                raise ValueError("Set a positive finite vLLM timeout_seconds or None.")
+            try:
+                timeout_seconds = float(timeout_seconds)
+            except OverflowError:
+                raise ValueError("Set a positive finite vLLM timeout_seconds or None.") from None
+        if type(max_tokens) is not int or max_tokens < 1:
+            raise ValueError("Set positive vLLM max_tokens.")
         if type(temperature) not in (int, float) or not 0 <= temperature <= 2:
             raise ValueError("vLLM temperature must be between 0 and 2.")
         if top_p is not None and (type(top_p) not in (int, float) or not 0 < top_p <= 1):
@@ -80,8 +108,19 @@ class VLLMClient:
         if model_revision is not None and (not isinstance(model_revision, str) or not model_revision.strip()):
             raise ValueError("The model revision must be nonempty text.")
         self.model_revision = model_revision
+        if context_window is not None and (type(context_window) is not int or context_window < 1):
+            raise ValueError("Set a positive vLLM context_window.")
+        if type(min_completion_tokens) is not int or min_completion_tokens < 1:
+            raise ValueError("Set positive vLLM min_completion_tokens.")
+        if type(context_margin) is not int or context_margin < 0:
+            raise ValueError("Set a nonnegative vLLM context_margin.")
+        if context_window is not None and context_margin + min(min_completion_tokens, max_tokens) >= context_window:
+            raise ValueError("The vLLM window must leave room for the prompt, output reserve and margin.")
         self.timeout_seconds = timeout_seconds
         self.max_tokens = max_tokens
+        self.context_window = context_window
+        self.min_completion_tokens = min_completion_tokens
+        self.context_margin = context_margin
         self._api_key = api_key
         self._sampling: dict[str, JsonValue] = {"max_tokens": max_tokens, "temperature": temperature}
         for name, value in (("top_p", top_p), ("seed", seed), ("chat_template_kwargs", chat_template_kwargs)):
@@ -95,6 +134,9 @@ class VLLMClient:
                   **deepcopy(self._sampling)}
         if self.model_revision is not None:
             result["model_revision"] = self.model_revision
+        if self.context_window is not None:
+            result.update(context_window=self.context_window, min_completion_tokens=self.min_completion_tokens,
+                          context_margin=self.context_margin)
         return result
 
     def list_models(self) -> tuple[str, ...]:
@@ -111,14 +153,26 @@ class VLLMClient:
             raise VLLMError("The configured model is not served by the vLLM endpoint.")
 
     def chat(self, messages: Sequence[dict[str, JsonValue]], *,
-             tools: Sequence[dict[str, JsonValue]] | None = None) -> dict[str, JsonValue]:
+             tools: Sequence[dict[str, JsonValue]] | None = None,
+             max_tokens: int | None = None, tool_choice: Literal["required"] | None = None) -> dict[str, JsonValue]:
         if not messages or any(not isinstance(message, dict) for message in messages):
             raise ValueError("Supply a nonempty list of chat message objects.")
+        if tool_choice is not None and (tool_choice != "required" or not tools):
+            raise ValueError("Only tool_choice='required' with a nonempty tool list is supported.")
+        if max_tokens is not None and (type(max_tokens) is not int or max_tokens < 1):
+            raise ValueError("Set positive vLLM max_tokens for a chat request.")
+        requested = self.max_tokens if max_tokens is None else min(max_tokens, self.max_tokens)
         request: dict[str, JsonValue] = {
             "model": self.model, "messages": list(messages), "stream": False, "n": 1, **self._sampling,
+            "max_tokens": requested,
         }
         if tools:
-            request.update(tools=list(tools), tool_choice="auto")
+            request.update(tools=list(tools), tool_choice=tool_choice or "auto")
+        budget = None
+        if self.context_window is not None:
+            reserve = min(self.min_completion_tokens, requested) if max_tokens is None else requested
+            budget = self._context_budget(request, self.context_window, requested, reserve)
+            request["max_tokens"] = budget["effective_max_tokens"]
         response = self._request("chat/completions", request)
         choices = response.get("choices")
         if not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict):
@@ -144,10 +198,44 @@ class VLLMClient:
                 raise VLLMError("vLLM returned invalid tool calls.")
             if tool_calls:
                 result["tool_calls"] = tool_calls
-        return {"message": result, "finish_reason": choice.get("finish_reason"), "usage": response.get("usage"),
-                "id": response.get("id"), "model": response.get("model")}
+        completion = {"message": result, "finish_reason": choice.get("finish_reason"), "usage": response.get("usage"),
+                      "id": response.get("id"), "model": response.get("model")}
+        if budget is not None:
+            completion["context_budget"] = budget
+        return completion
 
-    def _request(self, route: str, payload: dict[str, JsonValue] | None = None) -> dict[str, JsonValue]:
+    def _context_budget(
+        self, request: dict[str, JsonValue], window: int, requested: int, reserve: int,
+    ) -> dict[str, int]:
+        # Tokenize the exact chat input, including tools and the configured template options.
+        # /tokenize accepts the tool definitions, but not the generation-only tool choice.
+        tokenize_request = {key: request[key] for key in ("model", "messages", "tools", "chat_template_kwargs")
+                            if key in request}
+        tokenize_request["add_generation_prompt"] = True
+        response = self._request("tokenize", tokenize_request, at_origin=True)
+        count = response.get("count")
+        served_window = response.get("max_model_len")
+        if type(count) is not int or count < 0:
+            raise VLLMError("vLLM /tokenize did not return a valid prompt token count.")
+        if type(served_window) is not int or served_window < 1:
+            raise VLLMError("vLLM /tokenize did not return a valid context window.")
+        window = min(window, served_window)
+        available = window - count - self.context_margin
+        if available < reserve:
+            raise VLLMContextBudgetError(count, window, reserve, self.context_margin)
+        return {
+            "prompt_tokens": count,
+            "context_window": window,
+            "min_completion_tokens": reserve,
+            "context_margin": self.context_margin,
+            "available_completion_tokens": available,
+            "requested_max_tokens": requested,
+            "effective_max_tokens": min(requested, available),
+        }
+
+    def _request(
+        self, route: str, payload: dict[str, JsonValue] | None = None, *, at_origin: bool = False,
+    ) -> dict[str, JsonValue]:
         headers = {"Accept": "application/json"}
         body = None
         if payload is not None:
@@ -158,7 +246,8 @@ class VLLMClient:
             headers["Content-Type"] = "application/json"
         if self._api_key is not None:
             headers["Authorization"] = f"Bearer {self._api_key}"
-        request = Request(f"{self.base_url}/{route}", data=body, headers=headers)
+        base_url = self.base_url.removesuffix("/v1") if at_origin else self.base_url
+        request = Request(f"{base_url}/{route}", data=body, headers=headers)
         try:
             with self._opener.open(request, timeout=self.timeout_seconds) as response:
                 raw = response.read(self._response_limit + 1)

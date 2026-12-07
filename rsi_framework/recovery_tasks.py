@@ -89,7 +89,7 @@ class TaskRecoveryMixin:
         self, snapshot: AttemptLog, archived: ArchivedVersion, cases: list[tuple[TaskRequest, str | None]], *,
         experiment_id: str | None, assessor_id: str | None,
     ) -> dict[str, JsonValue]:
-        from .docker_runtime import DockerExecutionError, _REQUEST_LIMIT
+        from .docker_runtime import DockerExecutionError, _REQUEST_LIMIT, _WORKSPACE_PROFILE
 
         worker = self._inspect_worker_image()
         if not worker.work_order or not worker.history or (archived.tools.revision is not None and not worker.tools):
@@ -104,9 +104,13 @@ class TaskRecoveryMixin:
         payload = archived.tools.payload("task")
         frozen_cases = []
         for task, baseline_run_id in cases:
+            files = task.task_input.get("files") if isinstance(task.task_input, dict) else None
+            task_workspace = (worker.task_workspace and model is not None and task.task_id.startswith("polyglot:")
+                              and isinstance(files, dict) and bool(files))
+            profile = _WORKSPACE_PROFILE if task_workspace else conditions["profile"]
             order = asdict(task_work_order(
                 snapshot, task, experiment_id=experiment_id, version_id=version_id,
-                image_id=worker.image_id, profile=conditions["profile"],
+                image_id=worker.image_id, profile=profile,
                 timeout_seconds=conditions["timeout_seconds"], max_output_bytes=conditions["max_output_bytes"],
                 assessor_id=assessor_id, tools=tools,
             ))
@@ -115,6 +119,9 @@ class TaskRecoveryMixin:
                 "operation": "solve", "source": archived.task_source.source,
                 "history_protocol": 1, "tools": payload, "task_work_order": order,
             }
+            if task_workspace:
+                order["limits"]["max_model_calls"] = model.get("max_calls")
+                request_body["task_workspace_protocol"] = 1
             if worker.tool_events:
                 request_body["tool_event_protocol"] = 1
             if model is not None:
@@ -124,7 +131,11 @@ class TaskRecoveryMixin:
             request = ordered_json(request_body)
             if len(request.encode("utf-8")) > _REQUEST_LIMIT:
                 raise DockerExecutionError(f"Strategy request exceeds {_REQUEST_LIMIT} bytes.")
-            frozen_cases.append({"task": asdict(task), "baseline_run_id": baseline_run_id, "request_json": request})
+            case = {"task": asdict(task), "baseline_run_id": baseline_run_id, "request_json": request}
+            if task_workspace:
+                case["task_workspace"] = True
+                case["profile"] = profile
+            frozen_cases.append(case)
         return {
             **conditions, "version_id": version_id, "commit": archived.commit, "image_id": worker.image_id,
             "experiment_id": experiment_id, "assessor_id": assessor_id, "cases": frozen_cases,
@@ -193,21 +204,29 @@ class TaskRecoveryMixin:
         run_id = log.begin_task_run(
             TaskRequest(**case["task"]), run_id=stage.stage_id, experiment_id=config["experiment_id"],
             version_id=config["version_id"], commit=config["commit"], image_id=config["image_id"],
-            profile=config["profile"], timeout_seconds=config["timeout_seconds"],
+            profile=case.get("profile", config["profile"]), timeout_seconds=config["timeout_seconds"],
             max_output_bytes=config["max_output_bytes"], request_json=case["request_json"],
             assessor_id=config["assessor_id"], candidate_attempt_id=config.get("attempt_id"),
             baseline_run_id=case["baseline_run_id"],
         )
         history = HistoryService(log, None, read_log=snapshot, task_run_id=run_id)
-        self._bind_model(history)
+        self._bind_model(history, task_workspace=case.get("task_workspace", False))
         started = perf_counter_ns()
         output, failure = None, None
         trace = []
         options = {}
         if config.get("tool_events"):
-            options["tool_events"] = lambda event: log.record_tool_event(run_id, event, task_run=True)
+            def record_tool_event(event):
+                log.record_tool_event(run_id, event, task_run=True)
+                if case.get("task_workspace"):
+                    log.record_task_trajectory_event(run_id, "registered_tool", event)
+
+            options["tool_events"] = record_tool_event
         if config.get("trace"):
             options["trace"] = lambda source, event: trace.append({"source": source, **event})
+        if case.get("task_workspace"):
+            options["workspace"] = True
+            options["task_trajectory"] = lambda kind, payload: log.record_task_trajectory_event(run_id, kind, payload)
         try:
             output = self._execute_request(
                 config["image_id"], case["request_json"].encode("utf-8"), history, recovery_id=stage.stage_id,

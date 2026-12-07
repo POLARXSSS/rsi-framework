@@ -164,6 +164,14 @@ python3 -B -m rsi_framework.polyglot_pilot \
 
 `manifest.json` 保存模型、数据、镜像、用例划分和预算。`evidence.json` 汇总父版评分、改进尝试、候选复验和评分，以及一次原样提交起始源码的失败对照。可以用每条记录的运行 ID 和提交在执行账本、搜索账本与 Git 仓库定位原始证据。评估记录保存解答与测试文件摘要、判题镜像、命令、退出状态、时长、有界输出及可解析的通过和失败数量、失败测试名。长输出会标记截断。留出题只写入清单，留给最终测量。
 
+## Polyglot 单轨 20 轮实验
+
+[实验清单](experiments/polyglot-write-test-repair20.json) 记录了 seed 29、开发题顺序、评分与留出划分、模型版本、镜像摘要和检查点。本次 Slurm 排程包含搜索及搜索成功后的检查点冻结。清单记录的是提交时的配置和一次队列状态快照。
+
+新版 Polyglot 解答器在每道题的独立工作区里写代码、运行自测、修订并提交。正式评测在最终提交后独立运行，即使答案未通过，这次作答也可以正常结束。改进器按 `run_id` 用 `read_task_run(field="trajectory")` 查阅事件索引，再用 `field="event"` 和 `event_id` 分页查看代码修订、自测输出和模型交互，随后自行决定是否提交候选。
+
+改进器在候选工作区读取源码时，同一路径与文件内容 SHA-256 共用一个 `evidence_id`。不同读取片段通过 `view` 区分。读到相同的文件末尾时，复用已保存的片段并记录零新增行。
+
 ## Git 补丁提案
 
 这里使用一个预写改进策略演示补丁提交。它读取父代的 `task.py`，用 Python 标准库生成 unified diff，再把补丁和父版本 ID 一起返回。示例接续前面的 `store`、`task` 和 `runtime`。
@@ -209,8 +217,10 @@ assert runtime.solve(patched.version, {"message": "RSI"}) == {
 
 用 `create_root(task, improver, tools=starter_tools())` 创建带两个基础工具的根版本，`starter_tools` 由 `rsi_framework.starter_tools` 提供。两项工具均预装给改进角色，声明与源码归档在根版本的 `tools.json` 和 `tools/` 中。改进角色可随提案编辑这两个工具，也可注册新的工具。需要共用候选工作区的工具，在清单中声明 `"workspace": true` 和 `"roles": ["improvement"]`。
 
-- `editor` 支持 `view`、`create`、`str_replace`、`insert`、`undo_edit`。路径相对于候选工作区，`.` 表示根目录。编辑器面向 UTF-8 文件，替换必须唯一匹配。
+- `editor` 支持 `view`、`view_symbol`、`replace_symbol`、`create`、`str_replace`、`insert`、`undo_edit`。路径相对于候选工作区，`.` 表示根目录。Python 符号操作使用 `path` 和 `symbol`，例如 `task.py` 中的 `solve_task` 或类中的 `Agent.propose`。替换符号时把同名的新定义放入 `new_str`。文本替换要求旧片段唯一匹配。
 - `bash` 接受 `command`，从同一个工作区根目录启动非交互的 Bash，返回退出码、标准输出、标准错误与超时状态。调用之间共享文件，每次启动独立的 shell，单次命令上限为 8 秒，每路输出最多保留 32 KiB。框架的整轮执行时限也同时生效。
+
+Polyglot 初始改进器通过 `chat(messages, tools=definitions, tool_choice="required")` 发起结构化工具调用。每个结果按工具调用 ID 回传。用 `rsi_submit` 提交当前工作区的改动和预期目标，或用 `rsi_skip` 结束本次尝试。
 
 工作区从选中父版的策略、工具和宿主快照复制，在每次改进容器中创建。用 `rsi_framework.workspace.workspace_patch()` 读取 `task.py`、`improvement.py`、`tools.json`、`tools/` 与 `environment/` 相对父版的改动，再按现有方式返回 `PatchProposal`。这里只导出补丁，父版本与正式 Git 归档仍由宿主按原规则处理。工作区使用 32 MiB 临时文件系统，初始快照与请求合计须符合 1 MiB 的现有 worker 请求上限。回放会以同一父版快照重新创建工作区。
 

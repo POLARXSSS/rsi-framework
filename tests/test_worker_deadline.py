@@ -1,6 +1,7 @@
 """Keep task budgets and infrastructure failures distinct in scoring and replay."""
 
 from io import BytesIO
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -9,7 +10,7 @@ from threading import Event
 import unittest
 from unittest.mock import MagicMock, Mock, patch
 
-from rsi_framework.attempt_log import AttemptLog
+from rsi_framework.attempt_log import AttemptLog, AttemptStatus
 from rsi_framework.core import TaskRequest
 from rsi_framework.docker_runtime import DockerExecutionError, DockerStrategyRuntime, WorkerDeadlineExceeded, _WorkerImage
 from rsi_framework.effect_evidence import EffectVerdict, TaskFailureKind
@@ -86,6 +87,43 @@ class WorkerDeadlineTests(unittest.TestCase):
             with self.assertRaisesRegex(WorkerDeadlineExceeded, _DEADLINE):
                 self.runtime._run_attached("fixture", b"{}", None, None, None)
         process.kill.assert_called_once()
+
+    def test_worker_can_finish_without_a_deadline(self):
+        runtime = DockerStrategyRuntime(self.store, timeout_seconds=None)
+        process, _ = _times_out(b"fixture")
+        process.returncode = 0
+        with patch("rsi_framework.docker_runtime.subprocess.Popen", return_value=process):
+            self.assertEqual(runtime._run_attached("fixture", b"{}", None, None, None), b"fixture")
+        process.wait.assert_called_once_with(timeout=None)
+        process.kill.assert_not_called()
+
+    def test_no_deadline_is_frozen_for_task_proposal_and_replays(self):
+        unlimited = DockerStrategyRuntime(self.store, timeout_seconds=None)
+        task_plan_id, proposal_plan_id = "a" * 32, "b" * 32
+
+        def execute(runtime, _image, request, _history, **_options):
+            self.assertIsNone(runtime._timeout)
+            body = json.loads(request)
+            if body["operation"] == "solve":
+                self.assertIsNone(body["task_work_order"]["limits"]["timeout_seconds"])
+                return 7
+            self.assertIsNone(body["input"]["work_order"]["limits"]["timeout_seconds"])
+            return None
+
+        with (patch.object(DockerStrategyRuntime, "_inspect_worker_image", return_value=_FIXTURE_IMAGE),
+              patch.object(DockerStrategyRuntime, "_execute_request", autospec=True, side_effect=execute)):
+            run = unlimited.run_task(self.root.version, _CASE, self.log, plan_id=task_plan_id)
+            attempt = unlimited.improve_task(self.log, run.run_id, plan_id=proposal_plan_id)
+            self.assertIs(attempt.status, AttemptStatus.NO_PROPOSAL)
+            self.assertIsNone(run.timeout_seconds)
+            (call,) = self.log.worker_calls(attempt.attempt_id)
+            self.assertIsNone(call.timeout_seconds)
+            self.assertIsNone(self.log.worker_call(call.call_id).timeout_seconds)
+            journal = RecoveryStore(self.log)
+            for plan_id in (task_plan_id, proposal_plan_id):
+                self.assertIsNone(journal.get(plan_id).config["timeout_seconds"])
+            self.assertTrue(self.runtime.replay_task_run(self.log, run.run_id).matches)
+            self.assertTrue(self.runtime.replay_worker_call(self.log, call.call_id).matches)
 
     def test_recovers_logged_deadline_without_executing_or_calling_judge_again(self):
         with (patch.object(DockerStrategyRuntime, "_inspect_worker_image", return_value=_FIXTURE_IMAGE),

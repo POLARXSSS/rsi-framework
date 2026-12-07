@@ -13,6 +13,7 @@ from rsi_framework.effect_evidence import EffectVerdict, TaskAssessment
 from rsi_framework.git_store import GitVersionStore
 from rsi_framework.polyglot_strategies import polyglot_strategies
 from rsi_framework.tools import ToolRegistry
+from test_polyglot_source_access import _native_reply
 from test_work_orders import LocalWorkerRuntime
 
 
@@ -24,21 +25,19 @@ class _Model:
     def config(self):
         return {"model": "fixture"}
 
-    def chat(self, messages, *, tools=None):
+    def chat(self, messages, *, tools=None, tool_choice=None):
         self.calls.append(messages)
-        text = next(self.replies)
-        return {
-            "id": f"reply-{len(self.calls)}", "finish_reason": "stop",
-            "usage": {"completion_tokens": 17},
-            "message": {"role": "assistant", "content": text},
-        }
+        reply = next(self.replies)
+        if tools is None:
+            reply = {"message": {"role": "assistant", "content": reply}, "finish_reason": "stop"}
+        return {**reply, "id": f"reply-{len(self.calls)}", "usage": {"completion_tokens": 17}}
 
 
 class PolyglotReplyDiagnosticsTests(unittest.TestCase):
     def test_a_successful_retry_preserves_error_details_for_the_improver(self):
         invalid = '{"files":{"answer.py":"' + "x" * 4_500 + '"}'
         solution = {"files": {"answer.py": "answer = 7"}}
-        model = _Model((invalid, json.dumps(solution), '{"action":"skip"}'))
+        model = _Model((invalid, json.dumps(solution), _native_reply({"action": "skip"}, "skip")))
         with self.assertRaises(json.JSONDecodeError) as parse_failure:
             json.loads(invalid)
         error = parse_failure.exception

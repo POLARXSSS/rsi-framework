@@ -27,7 +27,7 @@ def run_holdout(
     *,
     image: str,
     holdout: tuple[str, ...],
-    worker_timeout: int = 600,
+    worker_timeout: int | None = 600,
     max_model_calls: int | None = 4,
     runtime_for: Callable[[ArchivedVersion], DockerStrategyRuntime] | None = None,
     assess: Callable[[TaskRequest, TaskObservation], TaskAssessment] | None = None,

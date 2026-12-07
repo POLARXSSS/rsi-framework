@@ -25,6 +25,8 @@ from .core import (
     AgentVersion,
     CaseFeedback,
     FATAL_IMPROVER_ERROR,
+    IMPROVER_STALLED_NO_NEW_EVIDENCE,
+    TASK_MODEL_RESPONSE_BYTES,
     ExpectedEffect,
     ImprovementContext,
     ImprovementDecision,
@@ -52,6 +54,7 @@ from .work_orders import improvement_work_order
 from .vllm_client import VLLMClient
 
 _REQUEST_LIMIT = 1024 * 1024
+_LONG_MODEL_FRAME_LIMIT = 4 * 1024 * 1024
 _DOCKER_TIMEOUT = 30
 _HISTORY_LABEL = "org.rsi-framework.history-protocol"
 _TRACE_LABEL = "org.rsi-framework.trace-protocol"
@@ -60,6 +63,7 @@ _ENVIRONMENT_LABEL = "org.rsi-framework.environment-snapshot"
 _WORK_ORDER_LABEL = "org.rsi-framework.work-order"
 _TOOL_EVENT_LABEL = "org.rsi-framework.tool-events"
 _WORKSPACE_LABEL = "org.rsi-framework.candidate-workspace"
+_TASK_WORKSPACE_LABEL = "org.rsi-framework.task-workspace"
 _MODEL_LABEL = "org.rsi-framework.model-bridge"
 _TRACE_FRAME_LIMIT = 8192
 _TRACE_EVENT_LIMIT = 64
@@ -95,6 +99,7 @@ _Assessor = Callable[
 ]
 _TraceRecorder = Callable[[str, dict[str, JsonValue]], None]
 _ToolEventRecorder = Callable[[dict[str, JsonValue]], None]
+_TaskTrajectoryRecorder = Callable[[str, dict[str, JsonValue]], None]
 _TaskAssessor = Callable[[TaskRequest, TaskObservation], TaskAssessment]
 
 
@@ -118,6 +123,7 @@ class _WorkerImage:
     tool_events: bool = False
     workspace: bool = False
     model: bool = False
+    task_workspace: bool = False
 
 
 @dataclass(slots=True)
@@ -150,6 +156,10 @@ class FatalImproverError(DockerExecutionError):
     """An uncaught code error stopped the candidate's improvement strategy."""
 
 
+class ImproverStalledNoNewEvidence(DockerExecutionError):
+    """The improver stopped after repeated reads of existing evidence."""
+
+
 class WorkerDeadlineExceeded(DockerExecutionError):
     """The running strategy reached its frozen execution time limit."""
 
@@ -164,15 +174,17 @@ class DockerStrategyRuntime(TaskRecoveryMixin, EffectRecoveryMixin):
         store: GitVersionStore,
         *,
         image: str = "rsi-framework-worker:local",
-        timeout_seconds: float = 15,
+        timeout_seconds: float | None = 15,
         max_output_bytes: int = 128 * 1024,
         model: VLLMClient | None = None,
         max_model_calls: int | None = 4,
     ) -> None:
         if not image or image.startswith("-") or any(char.isspace() for char in image):
             raise ValueError("Supply a Docker worker image name or digest.")
-        if not math.isfinite(timeout_seconds) or timeout_seconds <= 0 or max_output_bytes <= 0:
-            raise ValueError("The timeout and output limit must be positive and finite.")
+        if timeout_seconds is not None and (not math.isfinite(timeout_seconds) or timeout_seconds <= 0):
+            raise ValueError("The timeout must be positive and finite or None.")
+        if max_output_bytes <= 0:
+            raise ValueError("The output limit must be positive.")
         self._store = store
         self._image = image
         self._timeout = timeout_seconds
@@ -187,17 +199,27 @@ class DockerStrategyRuntime(TaskRecoveryMixin, EffectRecoveryMixin):
             return None
         return {**self._model.config(), "max_calls": self._max_model_calls}
 
-    def _bind_model(self, history: HistoryService) -> None:
+    def _bind_model(self, history: HistoryService, *, task_workspace: bool = False) -> None:
         model = self._model
         if model is None:
             return
 
-        def chat(messages: list, tools: list | None) -> JsonValue:
+        def chat(
+            messages: list, tools: list | None, *, max_tokens: int | None = None, tool_choice: str | None = None,
+        ) -> JsonValue:
             started = perf_counter_ns()
-            result = model.chat(messages, tools=tools)
+            options = {}
+            if max_tokens is not None:
+                options["max_tokens"] = max_tokens
+            if tool_choice is not None:
+                options["tool_choice"] = tool_choice
+            result = model.chat(messages, tools=tools, **options)
             return {**result, "latency_ms": (perf_counter_ns() - started) // 1_000_000}
 
-        history.bind_model(chat, self._max_model_calls)
+        if task_workspace:
+            history.bind_model(chat, self._max_model_calls, response_limit=TASK_MODEL_RESPONSE_BYTES)
+        else:
+            history.bind_model(chat, self._max_model_calls)
 
     def _plan_conditions(self) -> dict[str, JsonValue]:
         digest = hashlib.sha256()
@@ -430,7 +452,10 @@ class DockerStrategyRuntime(TaskRecoveryMixin, EffectRecoveryMixin):
             try:
                 if previous is not None:
                     if previous.status == "failed":
-                        error = FatalImproverError if previous.error_type == FatalImproverError.__name__ else DockerExecutionError
+                        error = {
+                            FatalImproverError.__name__: FatalImproverError,
+                            ImproverStalledNoNewEvidence.__name__: ImproverStalledNoNewEvidence,
+                        }.get(previous.error_type, DockerExecutionError)
                         raise error(previous.error_message or "The proposal worker failed.")
                     proposal = self._decode_proposal(parent.version, json.loads(previous.response_json))
                 else:
@@ -1019,10 +1044,12 @@ class DockerStrategyRuntime(TaskRecoveryMixin, EffectRecoveryMixin):
     def replay_task_run(self, log: AttemptLog, run_id: str) -> ReplayComparison:
         """Replay a task's frozen work order and reads without assessing or recording it again."""
         run = log.task_run(run_id)
-        if run.observation is None or run.profile != _EXECUTION_PROFILE:
+        request = json.loads(run.request_json)
+        task_workspace = request.get("task_workspace_protocol") == 1
+        expected_profile = _WORKSPACE_PROFILE if task_workspace else _EXECUTION_PROFILE
+        if run.observation is None or run.profile != expected_profile:
             raise ValueError("The task run is incomplete or requires a different execution profile.")
         archived = self._store.load(run.version_id)
-        request = json.loads(run.request_json)
         if (archived.commit != run.commit or request.get("operation") != "solve"
                 or request.get("source") != archived.task_source.source
                 or request.get("tools") != archived.tools.payload("task")):
@@ -1040,6 +1067,13 @@ class DockerStrategyRuntime(TaskRecoveryMixin, EffectRecoveryMixin):
         options = {"tool_events": replayed_tools.append} if replayed_tools is not None else {}
         if replayed_trace is not None:
             options["trace"] = lambda source, event: replayed_trace.append({"source": source, **event})
+        replayed_actions = []
+        if task_workspace:
+            def capture_action(kind, payload):
+                if kind != "check_output":
+                    replayed_actions.append({"kind": kind, "payload": payload})
+
+            options.update(workspace=True, task_trajectory=capture_action)
         try:
             try:
                 output = replay._execute_request(run.image_id, run.request_json.encode("utf-8"), history, **options)
@@ -1063,6 +1097,7 @@ class DockerStrategyRuntime(TaskRecoveryMixin, EffectRecoveryMixin):
             error == run.observation.error
             and run.observation.failure_kind in (None, failure_kind)
             and (error is not None or ordered_json(output) == ordered_json(run.observation.output))
+            and (not task_workspace or tuple(replayed_actions) == log.task_trajectory_actions(run_id))
         )
         return ReplayComparison(
             run_id, matches and False not in (tool_matches, trace_matches),
@@ -1078,6 +1113,7 @@ class DockerStrategyRuntime(TaskRecoveryMixin, EffectRecoveryMixin):
         recovery_id: str | None = None,
         tool_events: _ToolEventRecorder | None = None,
         workspace: bool = False,
+        task_trajectory: _TaskTrajectoryRecorder | None = None,
     ) -> JsonValue:
         name = _container_name(recovery_id) if recovery_id is not None else f"rsi-worker-{uuid4().hex}"
         labels = [f"--label={_WORKER_LABEL}"]
@@ -1094,7 +1130,8 @@ class DockerStrategyRuntime(TaskRecoveryMixin, EffectRecoveryMixin):
                 if created.returncode:
                     raise DockerExecutionError(f"Could not create Docker worker: {_detail(created.stderr)}")
             with _trace_host_step(trace, "worker_execution"):
-                output = self._run_attached(name, request, history, trace, tool_events)
+                options = {"task_trajectory": task_trajectory} if task_trajectory is not None else {}
+                output = self._run_attached(name, request, history, trace, tool_events, **options)
         finally:
             if created is not None and created.returncode == 0:
                 self._remove_worker(name)
@@ -1103,9 +1140,11 @@ class DockerStrategyRuntime(TaskRecoveryMixin, EffectRecoveryMixin):
             result = json.loads(output, parse_constant=_invalid_constant)
         except (UnicodeDecodeError, ValueError, RecursionError) as exc:
             raise DockerExecutionError("The Docker worker returned invalid JSON.") from exc
-        value = result["value"] if any(channel is not None for channel in (history, trace, tool_events)) else result
-        if isinstance(value, dict) and value.keys() == {FATAL_IMPROVER_ERROR}:
+        value = result["value"] if any(channel is not None for channel in (history, trace, tool_events, task_trajectory)) else result
+        if isinstance(value, dict) and value.keys() in ({FATAL_IMPROVER_ERROR}, {IMPROVER_STALLED_NO_NEW_EVIDENCE}):
             if json.loads(request).get("report_improver_failure"):
+                if IMPROVER_STALLED_NO_NEW_EVIDENCE in value:
+                    raise ImproverStalledNoNewEvidence(value[IMPROVER_STALLED_NO_NEW_EVIDENCE])
                 raise FatalImproverError(value[FATAL_IMPROVER_ERROR])
         return value
 
@@ -1148,23 +1187,25 @@ class DockerStrategyRuntime(TaskRecoveryMixin, EffectRecoveryMixin):
             f'|{{{{index .Config.Labels "{_TOOL_EVENT_LABEL}"}}}}'
             f'|{{{{index .Config.Labels "{_WORKSPACE_LABEL}"}}}}'
             f'|{{{{index .Config.Labels "{_MODEL_LABEL}"}}}}'
+            f'|{{{{index .Config.Labels "{_TASK_WORKSPACE_LABEL}"}}}}'
         )
         result = _docker(
             "image", "inspect", "--format", image_format, self._image if image is None else image,
         )
         if result.returncode:
             raise DockerExecutionError(f"Could not inspect Docker worker image: {_detail(result.stderr)}")
-        image_id, history, trace, tools, environment, work_order, tool_events, workspace, model = (
+        image_id, history, trace, tools, environment, work_order, tool_events, workspace, model, task_workspace = (
             result.stdout.decode("utf-8").strip().split("|")
         )
         return _WorkerImage(
             image_id, history == "1", trace == "1", tools == "1", environment == "1", work_order == "1",
-            tool_events == "1", workspace == "1", model == "1",
+            tool_events == "1", workspace == "1", model == "1", task_workspace == "1",
         )
 
     def _run_attached(
         self, name: str, request: bytes, history: HistoryChannel | None, trace: _TraceRecorder | None,
         tool_events: _ToolEventRecorder | None,
+        task_trajectory: _TaskTrajectoryRecorder | None = None,
     ) -> bytes:
         limited = Event()
         model_blocked = Event()
@@ -1197,6 +1238,7 @@ class DockerStrategyRuntime(TaskRecoveryMixin, EffectRecoveryMixin):
                     with process.stdin:
                         self._exchange_frames(
                             process.stdin, process.stdout, request, stdout, history, trace, tool_events, model_blocked,
+                            task_trajectory,
                         )
                 except BrokenPipeError:
                     # An exiting worker can close stdin before reading a response.
@@ -1207,7 +1249,7 @@ class DockerStrategyRuntime(TaskRecoveryMixin, EffectRecoveryMixin):
                         process.kill()
 
             threads = [Thread(target=drain, args=(process.stderr, stderr), daemon=True)]
-            interactive = any(channel is not None for channel in (history, trace, tool_events))
+            interactive = any(channel is not None for channel in (history, trace, tool_events, task_trajectory))
             if not interactive:
                 threads.extend((
                     Thread(target=_send, args=(process.stdin, request), daemon=True),
@@ -1240,9 +1282,9 @@ class DockerStrategyRuntime(TaskRecoveryMixin, EffectRecoveryMixin):
         if wait_timeout is not None:
             if deadline_during_model_block:
                 raise DockerExecutionError(
-                    f"Worker exceeded {self._timeout:g} seconds while a model reply was pending or unavailable."
+                    f"Worker exceeded {wait_timeout.timeout:g} seconds while a model reply was pending or unavailable."
                 ) from wait_timeout
-            raise WorkerDeadlineExceeded(f"Strategy exceeded {self._timeout:g} seconds.") from wait_timeout
+            raise WorkerDeadlineExceeded(f"Strategy exceeded {wait_timeout.timeout:g} seconds.") from wait_timeout
         if status:
             raise DockerExecutionError(f"Docker worker exited with code {status}: {_detail(stderr)}")
         if interactive and not stdout:
@@ -1259,24 +1301,40 @@ class DockerStrategyRuntime(TaskRecoveryMixin, EffectRecoveryMixin):
         trace: _TraceRecorder | None,
         tool_events: _ToolEventRecorder | None,
         model_blocked: Event,
+        task_trajectory: _TaskTrajectoryRecorder | None = None,
     ) -> None:
         writer.write(request + b"\n")
         writer.flush()
         remaining = self._output_limit
         trace_limit = _TRACE_FRAME_LIMIT if trace is not None else 0
         tool_limit = _TOOL_FRAME_LIMIT if tool_events is not None else 0
+        trajectory_limit = _LONG_MODEL_FRAME_LIMIT if task_trajectory is not None else 0
         model = json.loads(request).get("model") if history is not None else None
-        model_frame_limit = _REQUEST_LIMIT if isinstance(model, dict) and model.get("max_calls", 0) is None else 0
+        model_frame_limit = 0
+        if isinstance(model, dict):
+            context_window = model.get("context_window")
+            if task_trajectory is not None or (type(context_window) is int and context_window > 32768):
+                model_frame_limit = _LONG_MODEL_FRAME_LIMIT
+            elif model.get("max_calls", 0) is None:
+                model_frame_limit = _REQUEST_LIMIT
         trace_count = 0
         tool_count = 0
-        while line := reader.readline(max(remaining, trace_limit, tool_limit, model_frame_limit) + 1):
-            if len(line) > max(remaining, trace_limit, tool_limit, model_frame_limit):
+        frame_limit = max(trace_limit, tool_limit, model_frame_limit, trajectory_limit)
+        while line := reader.readline(max(remaining, frame_limit) + 1):
+            if len(line) > max(remaining, frame_limit):
                 raise ValueError(f"Strategy output exceeded {self._output_limit} bytes on stdout.")
             if not line.endswith(b"\n") or result:
                 raise ValueError("Expected a complete JSON line before the final result.")
             frame = json.loads(line, parse_constant=_invalid_constant)
             if not isinstance(frame, dict):
                 raise ValueError("Worker protocol frames must be JSON objects.")
+            if frame.get("type") == "task_trajectory" and task_trajectory is not None:
+                kind, payload = frame.get("kind"), frame.get("payload")
+                if (len(line) > trajectory_limit or frame.keys() != {"type", "kind", "payload"}
+                        or not isinstance(kind, str) or not isinstance(payload, dict)):
+                    raise ValueError("Invalid task trajectory frame.")
+                task_trajectory(kind, payload)
+                continue
             if frame.get("type") == "trace_event" and trace is not None:
                 trace_count += 1
                 if len(line) > trace_limit or trace_count > _TRACE_EVENT_LIMIT:
@@ -1290,6 +1348,12 @@ class DockerStrategyRuntime(TaskRecoveryMixin, EffectRecoveryMixin):
                     raise ValueError("Tool recording exceeded the frame size or event count limit.")
                 validate_tool_event(frame)
                 tool_events(frame)
+                continue
+            if (task_trajectory is not None and frame.get("type") == "result"
+                    and frame.keys() == {"type", "value"}):
+                if len(line) > self._output_limit:
+                    raise ValueError(f"Strategy output exceeded {self._output_limit} bytes on stdout.")
+                result.extend(line)
                 continue
             if model_frame_limit and frame.get("type") == "history_query" and frame.get("method") == MODEL_METHOD:
                 # Each prompt can carry the conversation so far, so bound each request independently.

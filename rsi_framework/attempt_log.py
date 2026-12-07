@@ -22,6 +22,9 @@ from .effect_evidence import (
 from .replay import WorkerCall, ordered_json
 from .tool_evidence import validate_tool_event
 
+# Worker deadlines are positive. A negative value preserves the NOT NULL columns in existing ledgers.
+_NO_WORKER_DEADLINE = -1.0
+
 _EFFECT_ROWS = """
     SELECT e.attempt_id, e.execution_id, a.parent_version_id, e.child_version_id,
            COALESCE(e.evaluation_finished_at, e.recorded_at) AS recorded_at,
@@ -101,7 +104,7 @@ class TaskRunRecord:
     commit: str
     image_id: str
     profile: str
-    timeout_seconds: float
+    timeout_seconds: float | None
     max_output_bytes: int
     request_json: str
     started_at: str
@@ -252,6 +255,18 @@ class AttemptLog:
                     response_json TEXT NOT NULL,
                     PRIMARY KEY (run_id, sequence)
                 );
+                CREATE TABLE IF NOT EXISTS task_trajectory_events (
+                    event_id INTEGER PRIMARY KEY,
+                    run_id TEXT NOT NULL REFERENCES task_runs (run_id),
+                    kind TEXT NOT NULL,
+                    recorded_at TEXT NOT NULL,
+                    summary_json TEXT NOT NULL,
+                    payload_json TEXT,
+                    exchange_sequence INTEGER,
+                    CHECK ((payload_json IS NULL) <> (exchange_sequence IS NULL)),
+                    FOREIGN KEY (run_id, exchange_sequence) REFERENCES task_history_queries (run_id, sequence)
+                );
+                CREATE INDEX IF NOT EXISTS task_trajectory_run ON task_trajectory_events (run_id, event_id);
                 CREATE TABLE IF NOT EXISTS task_reassessments (
                     assessment_id TEXT NOT NULL PRIMARY KEY,
                     run_id TEXT NOT NULL REFERENCES task_runs (run_id),
@@ -382,7 +397,7 @@ class AttemptLog:
 
     def begin_task_run(
         self, task: TaskRequest, *, experiment_id: str | None, version_id: str, commit: str,
-        image_id: str, profile: str, timeout_seconds: float, max_output_bytes: int,
+        image_id: str, profile: str, timeout_seconds: float | None, max_output_bytes: int,
         request_json: str, assessor_id: str | None, candidate_attempt_id: str | None, baseline_run_id: str | None,
         run_id: str | None = None,
     ) -> str:
@@ -406,8 +421,9 @@ class AttemptLog:
                 ' request_json, started_at, assessor_id, candidate_attempt_id, baseline_run_id)'
                 ' VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
                 (run_id, task.task_id, task.contract_key, task.case_key, ordered_json(asdict(task)), experiment_id,
-                 version_id, commit, image_id, profile, timeout_seconds, max_output_bytes, request_json,
-                 _utc_now(), assessor_id, candidate_attempt_id, baseline_run_id),
+                 version_id, commit, image_id, profile,
+                 _NO_WORKER_DEADLINE if timeout_seconds is None else timeout_seconds, max_output_bytes,
+                 request_json, _utc_now(), assessor_id, candidate_attempt_id, baseline_run_id),
             )
         return run_id
 
@@ -516,6 +532,90 @@ class AttemptLog:
             )
             return tuple(_record(row) for row in rows)
 
+    def record_task_trajectory_event(
+        self, run_id: str, kind: str, payload: dict[str, JsonValue],
+    ) -> None:
+        """Archive an exact solver event while its task run is active."""
+        summary = {
+            name: value for name in ("path", "check_id", "command", "field", "offset", "exit_code",
+                                    "timed_out", "reason", "finish_reason")
+            if type(value := payload.get(name)) in (str, int, bool)
+        }
+        summary = {name: value[:160] if isinstance(value, str) else value for name, value in summary.items()}
+        with self._connection(timeout=1) as conn:
+            added = conn.execute(
+                "INSERT INTO task_trajectory_events (run_id, kind, recorded_at, summary_json, payload_json)"
+                " SELECT run_id, ?, ?, ?, ? FROM task_runs WHERE run_id = ? AND finished_at IS NULL",
+                (kind, _utc_now(), ordered_json(summary), ordered_json(payload), run_id),
+            )
+            if added.rowcount != 1:
+                raise ValueError("Cannot record a trajectory event for an inactive task run.")
+
+    def task_trajectory_index(
+        self, run_id: str, *, recent_limit: int | None = None,
+    ) -> tuple[int, list[dict[str, JsonValue]]]:
+        """Return the event count and references, or recent action references, oldest first."""
+        with self._connection() as conn:
+            if not self._has_task_trajectory(conn):
+                return 0, []
+            columns = "SELECT event_id, kind, recorded_at, summary_json FROM task_trajectory_events WHERE run_id = ?"
+            if recent_limit is None:
+                rows = list(conn.execute(columns + " ORDER BY event_id", (run_id,)))
+                count = len(rows)
+            else:
+                count = conn.execute(
+                    "SELECT count(*) FROM task_trajectory_events WHERE run_id = ?", (run_id,),
+                ).fetchone()[0]
+                rows = list(conn.execute(
+                    columns + " AND kind NOT IN ('model', 'check_output') ORDER BY event_id DESC LIMIT ?",
+                    (run_id, recent_limit),
+                ))
+                rows.reverse()
+        return count, [
+            {"event_id": row["event_id"], "kind": row["kind"], "recorded_at": row["recorded_at"],
+             **json.loads(row["summary_json"])}
+            for row in rows
+        ]
+
+    def task_trajectory_event(self, run_id: str, event_id: int) -> dict[str, JsonValue] | None:
+        """Read one complete recorded event, including model transcripts by reference."""
+        with self._connection() as conn:
+            if not self._has_task_trajectory(conn):
+                return None
+            row = conn.execute(
+                "SELECT e.*, q.request_json, q.response_json FROM task_trajectory_events AS e"
+                " LEFT JOIN task_history_queries AS q ON q.run_id = e.run_id AND q.sequence = e.exchange_sequence"
+                " WHERE e.run_id = ? AND e.event_id = ?", (run_id, event_id),
+            ).fetchone()
+        if row is None:
+            return None
+        if row["exchange_sequence"] is None:
+            payload = json.loads(row["payload_json"])
+        else:
+            payload = {"sequence": row["exchange_sequence"], "request": json.loads(row["request_json"]),
+                       "response": json.loads(row["response_json"])}
+        return {"event_id": row["event_id"], "kind": row["kind"], "recorded_at": row["recorded_at"],
+                "payload": payload}
+
+    def task_trajectory_actions(self, run_id: str) -> tuple[dict[str, JsonValue], ...]:
+        """Read solver actions, excluding traffic checked by replay through other records."""
+        with self._connection() as conn:
+            if not self._has_task_trajectory(conn):
+                return ()
+            rows = conn.execute(
+                "SELECT kind, payload_json FROM task_trajectory_events"
+                " WHERE run_id = ? AND exchange_sequence IS NULL"
+                " AND kind NOT IN ('check_output', 'registered_tool') ORDER BY event_id",
+                (run_id,),
+            )
+            return tuple({"kind": row["kind"], "payload": json.loads(row["payload_json"])} for row in rows)
+
+    def _has_task_trajectory(self, conn: sqlite3.Connection) -> bool:
+        # Frozen snapshots from before trajectory recording may lack this table.
+        return not self._read_only or conn.execute(
+            "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'task_trajectory_events'",
+        ).fetchone() is not None
+
     def record_task_history_exchange(self, run_id: str, exchange: HistoryExchange) -> None:
         with self._connection() as conn:
             conn.execute(
@@ -523,6 +623,12 @@ class AttemptLog:
                 " VALUES (?, ?, ?, ?)",
                 (run_id, exchange.sequence, ordered_json(exchange.request), ordered_json(exchange.response)),
             )
+            if exchange.response.get("type") == "model_pending":
+                conn.execute(
+                    "INSERT INTO task_trajectory_events (run_id, kind, recorded_at, summary_json, exchange_sequence)"
+                    " VALUES (?, 'model', ?, ?, ?)",
+                    (run_id, _utc_now(), ordered_json({"sequence": exchange.sequence}), exchange.sequence),
+                )
 
     def task_history_exchanges(self, run_id: str) -> tuple[HistoryExchange, ...]:
         with self._connection() as conn:
@@ -706,7 +812,7 @@ class AttemptLog:
         commit: str,
         image_id: str,
         profile: str,
-        timeout_seconds: float,
+        timeout_seconds: float | None,
         max_output_bytes: int,
         request_json: str,
         call_id: str | None = None,
@@ -719,7 +825,8 @@ class AttemptLog:
                 " status, started_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?)",
                 (
                     call_id, attempt_id, execution_id, phase, version_id, commit, image_id,
-                    profile, timeout_seconds, max_output_bytes, request_json, _utc_now(),
+                    profile, _NO_WORKER_DEADLINE if timeout_seconds is None else timeout_seconds,
+                    max_output_bytes, request_json, _utc_now(),
                 ),
             )
         return call_id
@@ -749,7 +856,7 @@ class AttemptLog:
             row = conn.execute("SELECT * FROM worker_calls WHERE call_id = ?", (call_id,)).fetchone()
             if row is None:
                 raise KeyError(f"No recorded worker call: {call_id}")
-            return WorkerCall(**dict(row))
+            return _worker_call(row)
 
     def worker_calls(
         self, attempt_id: str, *, execution_id: str | None = None, _timeout: float = 15,
@@ -761,7 +868,7 @@ class AttemptLog:
             args += (execution_id,)
         with self._connection(_timeout) as conn:
             rows = conn.execute(query + " ORDER BY started_at, rowid", args)
-            return tuple(WorkerCall(**dict(row)) for row in rows)
+            return tuple(_worker_call(row) for row in rows)
 
     def record_effect_observations(
         self,
@@ -997,8 +1104,19 @@ def _canonical_json(value: JsonValue) -> str:
     return json.dumps(value, ensure_ascii=False, allow_nan=False, sort_keys=True, separators=(",", ":"))
 
 
-def _task_run(row: sqlite3.Row) -> TaskRunRecord:
+def _execution_values(row: sqlite3.Row) -> dict:
     values = dict(row)
+    if values["timeout_seconds"] == _NO_WORKER_DEADLINE:
+        values["timeout_seconds"] = None
+    return values
+
+
+def _worker_call(row: sqlite3.Row) -> WorkerCall:
+    return WorkerCall(**_execution_values(row))
+
+
+def _task_run(row: sqlite3.Row) -> TaskRunRecord:
+    values = _execution_values(row)
     for key in ("task_id", "contract_key", "case_key", "assessment_verdict"):
         values.pop(key)
     task = TaskRequest(**json.loads(values.pop("task_json")))

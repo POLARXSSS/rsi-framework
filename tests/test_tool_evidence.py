@@ -6,7 +6,7 @@ from io import BytesIO
 from rsi_framework._docker_worker import _write_json
 from rsi_framework.docker_runtime import _TOOL_FRAME_LIMIT
 from rsi_framework.tool_evidence import compare_tool_events, validate_tool_event
-from rsi_framework.tools import _install_tools, call_tool
+from rsi_framework.tools import ToolRegistry, _install_tools, call_tool
 
 
 def _descriptor(value, *, preview=True):
@@ -143,6 +143,55 @@ class ToolEvidenceTests(unittest.TestCase):
         ):
             with self.subTest(fields=descriptor.keys()), self.assertRaises(ValueError):
                 validate_tool_event({**terminal, "result": descriptor})
+
+
+class ToolArgumentContractTests(unittest.TestCase):
+    @staticmethod
+    def _registry(properties):
+        manifest = {"tools": [{
+            "name": "inspect",
+            "description": "Return the supplied tool arguments.",
+            "roles": ["improvement"],
+            "parameters": {"type": "object", "properties": properties},
+        }]}
+        return ToolRegistry.from_files(json.dumps(manifest), {"inspect": "def run(arguments):\n    return arguments\n"})
+
+    def test_registered_property_constraints_are_enforced_before_the_handler(self):
+        properties = {
+            "mode": {"type": "string", "enum": ["view", "edit"]},
+            "path": {"type": "string", "minLength": 1},
+            "range": {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 2,
+                      "description": "Omit range for the first page."},
+        }
+        registry = self._registry(properties)
+        self.assertEqual(registry.catalog("improvement")[0]["parameters"]["properties"], properties)
+        with _install_tools(registry.payload("improvement")):
+            for arguments in ({"mode": "view", "path": "a"}, {"range": [1, -1]}):
+                self.assertEqual(call_tool("inspect", arguments), arguments)
+            for arguments, message in (
+                ({"range": []}, "at least 2 items.*Omit range"),
+                ({"range": [1, 2, 3]}, "at most 2 items.*Omit range"),
+                ({"range": [True, 2]}, "items of type integer.*Omit range"),
+                ({"range": "all"}, "type array.*Omit range"),
+                ({"path": ""}, "length of at least 1"),
+                ({"mode": "nonsense"}, "one of 'view', 'edit'"),
+            ):
+                with self.subTest(arguments=arguments), self.assertRaisesRegex(ValueError, message):
+                    call_tool("inspect", arguments)
+
+    def test_invalid_property_constraints_are_rejected_when_registering(self):
+        for schema in (
+            {"type": "array", "minItems": True},
+            {"type": "array", "minItems": 3, "maxItems": 2},
+            {"type": "array", "items": {"type": "unknown"}},
+            {"type": "integer", "items": {"type": "integer"}},
+            {"type": "string", "enum": []},
+            {"type": "string", "enum": ["duplicate", "duplicate"]},
+            {"type": "string", "enum": ["x", 3]},
+            {"type": "string", "minLength": -1},
+        ):
+            with self.subTest(schema=schema), self.assertRaisesRegex(ValueError, "Tool inspect property"):
+                self._registry({"value": schema})
 
 
 if __name__ == "__main__":

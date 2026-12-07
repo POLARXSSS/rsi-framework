@@ -20,7 +20,7 @@ class WorkerCall:
     commit: str
     image_id: str
     profile: str
-    timeout_seconds: float
+    timeout_seconds: float | None
     max_output_bytes: int
     request_json: str
     status: str

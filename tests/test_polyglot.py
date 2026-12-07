@@ -72,6 +72,53 @@ class PolyglotTests(unittest.TestCase):
         self.assertIn("test_answer.py", assessment.evidence["test_sha256"])
         self.assertEqual(assessment.evidence["test_counts"], {"passed": 1})
 
+    def test_development_only_failure_details_leave_verdict_and_visibility_intact(self) -> None:
+        dataset = self._dataset()
+        assessor = polyglot.PolyglotPythonAssessor(dataset)
+        task = dataset.task("python__first")
+        submission = TaskObservation("version", 0, {"files": {"answer.py": "answer = 1\n"}})
+        digest = "sha256:" + "1" * 64
+        robot = {
+            "test_id": "test_answer.py::test_reset",
+            "exception_type": "AttributeError",
+            "object_type": "Robot",
+            "missing_attribute": "reset",
+        }
+        assertion = {"test_id": "test_answer.py::test_name", "exception_type": "AssertionError"}
+        frame = json.dumps([
+            {**robot, "traceback": "private test source", "locals": {"expected": "private expected value"}},
+            {**assertion, "message": "private assertion value", "missing_attribute": "ignored"},
+            {"test_id": "test_answer.py::test_not_failed", "exception_type": "AttributeError"},
+        ]).encode()
+        stdout = (
+            "FAILED test_answer.py::test_reset - AttributeError\n"
+            "FAILED test_answer.py::test_name - AssertionError\n"
+            "2 failed, 3 passed in 0.01s\n"
+        )
+
+        def run(image, command, directory, timeout_seconds, *, development):
+            self.assertEqual(development, polyglot._DIAGNOSTICS_NAME in command)
+            self.assertIn("--tb=no", command)
+            self.assertIn("--show-capture=no", command)
+            out = {"stdout": stdout, "stderr": "", "stdout_truncated": False}
+            if development:
+                out["failure_details_frame"] = frame
+            return 1, out
+
+        with (
+            patch.object(polyglot.subprocess, "check_output", return_value=digest + "\n"),
+            patch.object(polyglot, "_run_tests", side_effect=run),
+        ):
+            quiet = assessor(task, submission)
+            development = assessor.assess_development(task, submission)
+
+        self.assertIs(development.verdict, quiet.verdict)
+        self.assertEqual(development.evidence["test_counts"], quiet.evidence["test_counts"])
+        self.assertNotIn("failure_details", quiet.evidence)
+        self.assertNotIn("failure_details_frame", development.evidence)
+        self.assertEqual(development.evidence["failure_details"], [robot, assertion])
+        self.assertNotIn("private", json.dumps(development.evidence))
+
 
 if __name__ == "__main__":
     unittest.main()
