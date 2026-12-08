@@ -289,6 +289,7 @@ _VALIDATION_FOCUS = {
         "running another check. Check exact output and optional arguments where the specification defines them."
     ),
 }
+_SOLVER_POLICY_CHOICES = {(turns, focus) for turns in (0, 1, 2) for focus in _VALIDATION_FOCUS}
 _NUMBERED_SCRATCH_SCRIPT = compile_pattern(
     r"(?<![A-Za-z0-9_./-])(/tmp/[A-Za-z_-][A-Za-z0-9_-]*?)[0-9]+([.]py)(?![A-Za-z0-9_./-])"
 )
@@ -443,10 +444,26 @@ def propose(context):
                 except (OSError, RuntimeError, ValueError):
                     exact_edit = None
             if exact_edit is not None:
-                edit_definition, brief, insert_line, loop_index, indentation = exact_edit
+                archived_policies = _archived_solver_policies(context)
+                if _SOLVER_POLICY_CHOICES <= archived_policies | {exact_edit[-1]}:
+                    exact_edit = None
+            if exact_edit is not None:
+                edit_definition, brief, insert_line, loop_index, indentation, current_policy = exact_edit
+                if archived_policies:
+                    archived_choices = [
+                        {"repair_calls": turns, "validation_focus": focus} for turns, focus in sorted(archived_policies)
+                    ]
+                    brief += (
+                        "\\n\\nThese choices were already archived from the current parent. "
+                        "Choose different settings.\\n" + json.dumps(archived_choices, ensure_ascii=False)
+                    )
+                instructions = (
+                    "Choose a small reusable solver policy that addresses the observed budget failure. "
+                    if current_policy is None else
+                    "Replace the current solver policy with a different policy justified by the recorded failure. "
+                )
                 initial = [
-                    {"role": "system", "content": (
-                        "Choose a small reusable solver policy that addresses the observed budget failure. "
+                    {"role": "system", "content": instructions + (
                         f"{_SOLVER_POLICY_PROPOSAL} proposes and submits the chosen policy as a change in task.py. "
                         "Choose how to validate the first draft and reserve zero, one, or two repair calls "
                         "before the final submission call. Explain why those choices fit the evidence. "
@@ -547,7 +564,9 @@ def propose(context):
                     if proposal is not None:
                         return proposal
                 elif exact_edit is not None and name == _SOLVER_POLICY_PROPOSAL:
-                    proposal, notice = _propose_solver_policy(context, arguments, insert_line, loop_index, indentation)
+                    proposal, notice = _propose_solver_policy(
+                        context, arguments, insert_line, loop_index, indentation, current_policy, archived_policies,
+                    )
                     if proposal is not None:
                         return proposal
                 elif name == evidence_name:
@@ -672,15 +691,15 @@ def _focus_solver_edit(feedback, source, editor):
     if not editor or feedback["verdict"] != "not_met":
         return None
     recent = (feedback.get("trajectory") or {}).get("recent") or []
-    automatic_submission = any(
-        event.get("kind") == "submission" and event.get("reason") == "model_call_budget"
+    submission_reasons = {
+        event.get("reason")
         for event in recent
-    )
-    if not automatic_submission:
+        if event.get("kind") == "submission"
+    }
+    if not submission_reasons.intersection(("model_call_budget", "submitted")):
         return None
     editor_parameters = editor.get("parameters", {}).get("properties", {})
-    if "insert" not in editor_parameters.get("command", {}).get("enum", ()):
-        return None
+    editor_commands = editor_parameters.get("command", {}).get("enum", ())
     try:
         definitions = ast.parse(source).body
     except (SyntaxError, TypeError, ValueError):
@@ -691,10 +710,7 @@ def _focus_solver_edit(feedback, source, editor):
         return None
     loop = next((node for node in solver.body if isinstance(node, ast.For) and isinstance(node.target, ast.Name)
                  and ast.unparse(node.iter) == "range(calls)"), None)
-    if loop is None or any(
-        isinstance(node, ast.Name) and node.id == "definitions" and isinstance(node.ctx, ast.Store)
-        for node in ast.walk(loop)
-    ):
+    if loop is None:
         return None
     request = next((statement for statement in loop.body if isinstance(statement, ast.Try) and any(
         isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "chat"
@@ -705,6 +721,19 @@ def _focus_solver_edit(feedback, source, editor):
     if request is None or not excerpt or len(excerpt) > 10000:
         return None
     insert_line = request.lineno - 1
+    definition_writes = [
+        node for node in ast.walk(loop)
+        if isinstance(node, ast.Name) and node.id == "definitions" and isinstance(node.ctx, ast.Store)
+    ]
+    current_policy = None
+    if definition_writes:
+        if "str_replace" not in editor_commands:
+            return None
+        current_policy = _existing_solver_policy(source, request, loop.target.id, definition_writes)
+        if current_policy is None:
+            return None
+    elif "model_call_budget" not in submission_reasons or "insert" not in editor_commands:
+        return None
     definition = {"type": "function", "function": {
         "name": _SOLVER_POLICY_PROPOSAL,
         "description": "Submit a solver policy for independent self-tests, draft repair, and final submission.",
@@ -743,23 +772,44 @@ def _focus_solver_edit(feedback, source, editor):
             "regular tools. One-call budgets and automatic submission still work."
         ),
     }
+    if current_policy is not None:
+        turns, focus = current_policy
+        diagnostics.update(
+            current_policy={"repair_calls": turns, "validation_focus": focus},
+            submission_reason=next(
+                event["reason"] for event in reversed(recent)
+                if event.get("kind") == "submission" and event.get("reason") in ("model_call_budget", "submitted")
+            ),
+            failed_tests=(feedback.get("failed_tests") or [])[:5],
+            failure_details=(feedback.get("failure_details") or [])[:5],
+            observed_solver_behavior=(
+                "The solver submitted a draft with this policy and failed the official tests. "
+                "Choose different settings only when the submission and test evidence justify them."
+            ),
+        )
     brief = (
         json.dumps(diagnostics, ensure_ascii=False)
         + "\\n\\nCurrent _solve_workspace_task definition\\n```python\\n"
         + excerpt + "\\n```"
     )
-    return definition, brief, insert_line, loop.target.id, request.col_offset
+    return definition, brief, insert_line, loop.target.id, request.col_offset, current_policy
 
 
-def _propose_solver_policy(context, arguments, insert_line, loop_index, indentation):
-    turns = arguments.get("repair_calls")
-    focus = arguments.get("validation_focus")
-    goal, rationale = arguments.get("goal"), arguments.get("rationale")
-    if (arguments.keys() != {"repair_calls", "validation_focus", "goal", "rationale"}
-            or type(turns) is not int or turns not in (0, 1, 2)
-            or not isinstance(focus, str) or focus not in _VALIDATION_FOCUS
-            or not all(isinstance(value, str) and value.strip() for value in (goal, rationale))):
-        return None, "Choose 0, 1, or 2 repair calls and an allowed validation focus, then supply a nonblank goal and rationale."
+def _existing_solver_policy(source, request, loop_index, definition_writes):
+    lines = source.splitlines(keepends=True)
+    for turns in (0, 1, 2):
+        for focus in _VALIDATION_FOCUS:
+            block = _solver_policy_block(loop_index, request.col_offset, turns, focus)
+            first_line = request.lineno - block.count("\\n")
+            if (first_line > 0
+                    and "".join(lines[first_line - 1:request.lineno - 1]) == block
+                    and source.count(block) == 1
+                    and all(first_line <= node.lineno < request.lineno for node in definition_writes)):
+                return turns, focus
+    return None
+
+
+def _solver_policy_block(loop_index, indentation, turns, focus):
     block = (
         f"if {loop_index} == 0:\\n"
         f"    messages.append({{'role': 'user', 'content': {_VALIDATION_FOCUS[focus]!r}}})\\n"
@@ -774,14 +824,61 @@ def _propose_solver_policy(context, arguments, insert_line, loop_index, indentat
             "    messages.append({'role': 'user', 'content': 'Review the current draft and earlier check "
             "output. Correct a concrete issue before the final submission.'})\\n"
         )
+    return indent(block, " " * indentation)
+
+
+def _solver_policy_prefix(turns, focus):
+    return f"Validation focus: {focus}. Repair calls: {turns}. "
+
+
+def _archived_solver_policies(context):
+    list_attempts = getattr(getattr(context, "history", None), "list_attempts", None)
+    if not callable(list_attempts):
+        return set()
     try:
-        call_tool("editor", {"command": "insert", "path": "task.py", "insert_line": insert_line,
-                             "new_str": indent(block, " " * indentation)})
+        records = list_attempts(parent_version_id=context.parent.version_id, status="archived", limit=20)
+    except (HistoryQueryError, OSError, TypeError, ValueError):
+        return set()
+    if not isinstance(records, list):
+        return set()
+    rationales = [
+        row["rationale"] for row in records
+        if isinstance(row, dict) and isinstance(row.get("rationale"), str) and row.get("child_version_id")
+    ]
+    return {
+        (turns, focus) for turns, focus in _SOLVER_POLICY_CHOICES
+        if any(rationale.startswith(_solver_policy_prefix(turns, focus)) for rationale in rationales)
+    }
+
+
+def _propose_solver_policy(
+    context, arguments, insert_line, loop_index, indentation, current_policy, archived_policies=frozenset(),
+):
+    turns = arguments.get("repair_calls")
+    focus = arguments.get("validation_focus")
+    goal, rationale = arguments.get("goal"), arguments.get("rationale")
+    if (arguments.keys() != {"repair_calls", "validation_focus", "goal", "rationale"}
+            or type(turns) is not int or turns not in (0, 1, 2)
+            or not isinstance(focus, str) or focus not in _VALIDATION_FOCUS
+            or not all(isinstance(value, str) and value.strip() for value in (goal, rationale))):
+        return None, "Choose 0, 1, or 2 repair calls and an allowed validation focus, then supply a nonblank goal and rationale."
+    if (turns, focus) == current_policy:
+        return None, "This is the current solver policy. Choose different settings or skip."
+    if (turns, focus) in archived_policies:
+        return None, "This solver policy was already archived from the current parent. Choose different settings or skip."
+    new_block = _solver_policy_block(loop_index, indentation, turns, focus)
+    if current_policy is None:
+        edit = {"command": "insert", "path": "task.py", "insert_line": insert_line, "new_str": new_block}
+    else:
+        edit = {"command": "str_replace", "path": "task.py", "new_str": new_block,
+                "old_str": _solver_policy_block(loop_index, indentation, *current_policy)}
+    try:
+        call_tool("editor", edit)
     except (OSError, RuntimeError, ValueError, TypeError) as error:
         return None, f"Solver policy edit failed: {error}"
     return _try_submit(context, {
         "goal": goal[:200],
-        "rationale": f"Validation focus: {focus}. Repair calls: {turns}. {rationale[:480]}",
+        "rationale": _solver_policy_prefix(turns, focus) + rationale[:480],
         "targets": ["task_strategy"],
     })
 

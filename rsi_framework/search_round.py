@@ -4,16 +4,40 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass
 from uuid import uuid4
 
-from .attempt_log import AttemptLog, AttemptStatus, _validate_experiment_id
+from .attempt_log import AttemptLog, AttemptStatus, TaskRunRecord, _validate_experiment_id
 from .core import TaskRequest
 from .docker_runtime import DockerStrategyRuntime, FatalImproverError, _Assessor, _TaskAssessor
 from .effect_evidence import EffectVerdict
 from .recovery import _claim_file
 from .search import SearchResult, VersionTreeSearch, _read_step
+
+
+_CaseReward = Callable[[TaskRunRecord], float | None]
+
+
+def _whole_case_reward(run: TaskRunRecord) -> float | None:
+    if run.assessment is None or run.assessor_error is not None:
+        return None
+    if run.assessment.verdict == EffectVerdict.MET:
+        return 1.0
+    if run.assessment.verdict == EffectVerdict.NOT_MET:
+        return 0.0
+    return None
+
+
+def score_panel(runs: Iterable[TaskRunRecord], case_reward: _CaseReward) -> float | None:
+    """Weight tasks equally and abstain if any task has no comparable measurement."""
+    scores = []
+    for run in runs:
+        score = case_reward(run)
+        if score is None:
+            return None
+        scores.append(score)
+    return sum(scores) / len(scores) if scores else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -34,6 +58,7 @@ class SearchRoundRunner:
         experiment_id: str, scoring_cases: Iterable[TaskRequest], assess: _TaskAssessor,
         assessor_id: str, assess_effects: _Assessor | None = None,
         development_assessor: tuple[str, _TaskAssessor] | None = None,
+        scoring_protocol: tuple[str, _CaseReward] | None = None,
     ) -> None:
         _validate_experiment_id(experiment_id)
         if experiment_id is None:
@@ -71,6 +96,13 @@ class SearchRoundRunner:
         }
         if development_assessor is not None:
             settings["development_assessor_id"] = development_id
+        self._case_reward = _whole_case_reward
+        if scoring_protocol is not None:
+            reward_id, case_reward = scoring_protocol
+            if not isinstance(reward_id, str) or not reward_id.strip() or not callable(case_reward):
+                raise ValueError("A custom reward requires a callable and a stable scoring protocol ID.")
+            settings["scoring_protocol"] = reward_id
+            self._case_reward = case_reward
         model = runtime._model_config()
         if model is not None:
             settings["model"] = model
@@ -191,10 +223,7 @@ class SearchRoundRunner:
             )
             for case, plan_id in zip(self._scoring_cases, plan["scoring_plan_ids"], strict=True)
         ]
-        verdicts = [run.assessment.verdict if run.assessment is not None and run.assessor_error is None else None
-                    for run in runs]
-        if all(verdict in (EffectVerdict.MET, EffectVerdict.NOT_MET) for verdict in verdicts):
-            outcome["reward"] = verdicts.count(EffectVerdict.MET) / len(verdicts)
+        outcome["reward"] = score_panel(runs, self._case_reward)
         outcome["verification_run_ids"] = [run.run_id for run in verification]
         outcome["score_run_ids"] = [run.run_id for run in runs]
         return outcome

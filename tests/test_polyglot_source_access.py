@@ -339,6 +339,55 @@ class PolyglotContextTests(unittest.TestCase):
             self.assertIn("Repair calls: 1.", proposal.rationale)
             self.assertIn("Validation focus: boundaries.", proposal.rationale)
             self.assertEqual(len(requests), 5)
+
+            replacements = []
+            follow_up = []
+
+            def revise(messages, *, tools, tool_choice):
+                follow_up.append(messages)
+                count = len(follow_up)
+                if count <= 3:
+                    action = {"action": "bash", "arguments": {"command": f"echo {count}"}}
+                elif count == 4:
+                    self.assertIn("rsi_propose_solver_policy", {item["function"]["name"] for item in tools})
+                    self.assertIn("submitted", messages[1]["content"])
+                    action = policy
+                elif count == 5:
+                    action = {**policy, "repair_calls": 0}
+                else:
+                    action = {**policy, "repair_calls": 0, "validation_focus": "examples"}
+                return _native_reply(action, f"replace_policy_{count}")
+
+            def replace_policy(name, args):
+                if name == "editor":
+                    self.assertEqual((args["command"], args["path"]), ("str_replace", "task.py"))
+                    self.assertEqual(candidate.count(args["old_str"]), 1)
+                    replacements.append(args)
+                    (directory / "task.py").write_text(
+                        candidate.replace(args["old_str"], args["new_str"], 1), encoding="utf-8",
+                    )
+                    return {"changed": True}
+                return {"exit_code": 0, "stdout": "", "stderr": ""}
+
+            namespace, context = self._improver(revise, replace_policy, improve_calls=8)
+            context.work_order.feedback = {
+                "assessment": {"verdict": "not_met", "evidence": {"status": "fail", "test_counts": {"failed": 1}}},
+                "trajectory": {"recent": [{"kind": "submission", "reason": "submitted"}]},
+            }
+            context.sources.task = candidate
+            siblings = Mock(return_value=[{
+                "child_version_id": "another-child",
+                "rationale": "Validation focus: boundaries. Repair calls: 0. Use a direct boundary check.",
+            }])
+            context.history = SimpleNamespace(list_attempts=siblings)
+            namespace.update(workspace_path=lambda name: directory / name, workspace_patch=Mock(side_effect=["", "delta"]))
+            revised = namespace["propose"](context)
+            siblings.assert_called_once_with(parent_version_id=context.parent.version_id, status="archived", limit=20)
+            self.assertEqual(len(follow_up), 6)
+            self.assertEqual(len(replacements), 1)
+            self.assertIn("Repair calls: 0.", revised.rationale)
+            self.assertIn("Validation focus: examples.", revised.rationale)
+            revised_source = (directory / "task.py").read_text(encoding="utf-8")
         selected_tools = []
         executable = {"chat": lambda messages, *, tools: selected_tools.append(
             tuple(tool["function"]["name"] for tool in tools)
@@ -351,6 +400,10 @@ class PolyglotContextTests(unittest.TestCase):
         selected_tools.clear()
         executable["_solve_workspace_task"]({}, definitions, {"max_model_calls": 1})
         self.assertEqual(selected_tools, [full])
+        selected_tools.clear()
+        exec(revised_source, executable)
+        executable["_solve_workspace_task"]({}, definitions, {"max_model_calls": 4})
+        self.assertEqual(selected_tools, [full, full, full, ("task_submit",)])
 
     def test_virtual_reads_offer_the_correct_tool_for_each_id(self):
         run_id = "a" * 32

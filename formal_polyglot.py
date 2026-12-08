@@ -14,6 +14,7 @@ from tempfile import NamedTemporaryFile
 
 from rsi_framework.git_store import GitVersionStore
 from rsi_framework.polyglot import PolyglotDataset, PolyglotPythonAssessor, _IMAGE_PREFIX
+from rsi_framework.polyglot_formal_search import TEST_PASS_FRACTION, WHOLE_CASE, _scoring_configuration
 from rsi_framework.search import SearchPolicy
 from rsi_framework.vllm_client import VLLMClient
 
@@ -83,10 +84,14 @@ def _image_id(image: str) -> str:
     ).strip()
 
 
-def prepare(directory: Path, archive: Path, model: str, model_revision: str, worker: str) -> dict:
+def prepare(
+    directory: Path, archive: Path, model: str, model_revision: str, worker: str, *,
+    score_mode: str = WHOLE_CASE, scoring_test_totals: dict[str, int] | None = None,
+) -> dict:
     archive = archive.resolve()
     dataset = PolyglotDataset(archive)
     benchmark = _splits(dataset)
+    scoring_config = _scoring_configuration(tuple(benchmark["splits"]["scoring"]), score_mode, scoring_test_totals)
     assessor_images = {}
     for split in benchmark["splits"].values():
         for case in split:
@@ -116,6 +121,7 @@ def prepare(directory: Path, archive: Path, model: str, model_revision: str, wor
                           "exploration_interval": policy.exploration_interval,
                           "root_attempts": policy.root_attempts},
         "lineages": lineages,
+        **scoring_config,
     }
     directory.mkdir(parents=True, exist_ok=False)
     _write(directory / "experiment.json", experiment)
@@ -159,6 +165,8 @@ def search(directory: Path, seed: str) -> dict:
         max_rounds=experiment["max_rounds"], checkpoints=tuple(experiment["checkpoints"]),
         worker_timeout=experiment["worker_timeout"], max_model_calls=experiment["max_model_calls"],
         search_budget_seconds=experiment["search_budget_seconds"], assessor=assessor,
+        score_mode=experiment.get("score_mode", WHOLE_CASE),
+        scoring_test_totals=experiment.get("scoring_test_totals"),
     )
 
 
@@ -282,12 +290,19 @@ def main() -> None:
             command.add_argument("--model", required=True)
             command.add_argument("--model-revision", required=True)
             command.add_argument("--worker", default="rsi-framework-worker:local")
+            command.add_argument("--score-mode", choices=(WHOLE_CASE, TEST_PASS_FRACTION), default=WHOLE_CASE)
+            command.add_argument("--scoring-test-totals", type=Path,
+                                 help="JSON mapping from online case IDs to their fixed official test counts")
         if name in ("search", "holdout", "host-probes"):
             command.add_argument("--lineage", required=True)
     args = parser.parse_args()
     directory = args.directory.resolve()
     if args.command == "prepare":
-        result = prepare(directory, args.archive, args.model, args.model_revision, args.worker)
+        result = prepare(
+            directory, args.archive, args.model, args.model_revision, args.worker,
+            score_mode=args.score_mode,
+            scoring_test_totals=_read(args.scoring_test_totals) if args.scoring_test_totals else None,
+        )
     elif args.command == "freeze":
         result = freeze(directory)
     elif args.command == "report":

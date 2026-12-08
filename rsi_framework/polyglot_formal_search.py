@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import json
 import signal
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import asdict
-from functools import lru_cache
+from functools import lru_cache, partial
 from pathlib import Path
 from threading import current_thread, main_thread
 from time import monotonic, time
@@ -25,12 +25,14 @@ from .polyglot_pilot import _framework_environment
 from .polyglot_strategies import polyglot_strategies
 from .recovery import RecoveryStore, _claim_file
 from .search import SearchPolicy, VersionTreeSearch
-from .search_round import SearchRoundRunner
+from .search_round import SearchRoundRunner, _whole_case_reward, score_panel
 from .starter_tools import starter_tools
 from .vllm_client import VLLMClient
 
 
 _DEVELOPMENT_EXPERIMENT = "poly-formal-dev"
+WHOLE_CASE = "whole_case"
+TEST_PASS_FRACTION = "test_pass_fraction"
 _POLYGLOT_PASS_EFFECT = ExpectedEffect(
     "original-case-pass", "task", "original Polyglot development case",
     "The original development case passes the pinned Polyglot tests.",
@@ -44,6 +46,7 @@ def run_search(
     max_model_calls: int | None = 4, search_budget_seconds: int = 86400,
     runtime_factory: Callable[..., DockerStrategyRuntime] | None = None,
     assessor: PolyglotPythonAssessor | None = None,
+    score_mode: str = WHOLE_CASE, scoring_test_totals: Mapping[str, int] | None = None,
 ) -> dict:
     """Continue one lineage until its proposal or single-GPU time budget expires."""
     if type(max_rounds) is not int or max_rounds < 1 or len(development_schedule) != max_rounds:
@@ -56,6 +59,7 @@ def run_search(
         raise ValueError("Checkpoints must be increasing integers from round 0 through the round budget.")
     if type(search_budget_seconds) is not int or search_budget_seconds < 1:
         raise ValueError("Set a positive search time budget in seconds.")
+    scoring_config = _scoring_configuration(scoring, score_mode, scoring_test_totals)
 
     directory = directory.resolve()
     directory.mkdir(parents=True, exist_ok=True)
@@ -75,6 +79,7 @@ def run_search(
         "model": model.config(),
         "assessor_id": POLYGLOT_ASSESSOR_ID,
         "search_policy": asdict(policy),
+        **scoring_config,
     }
     judge = assessor if assessor is not None else PolyglotPythonAssessor(dataset)
     with _claim_file(directory / "formal-search.lock", "Formal search"):
@@ -126,10 +131,16 @@ def _run_search(
     path = directory / "search.sqlite3"
     search = VersionTreeSearch(store, path) if path.exists() else None
     versions = lru_cache(maxsize=None)(store.load)
-    baseline: list[dict] = []
+    baseline: list[TaskRunRecord] = []
     root_score = search.stats(root.version.version_id).reward if search is not None else None
     schedule = config["development_schedule"]
     scoring = config["scoring"]
+    scoring_protocol = None
+    case_reward = _whole_case_reward
+    if config.get("score_mode") == TEST_PASS_FRACTION:
+        totals = config["scoring_test_totals"]
+        case_reward = partial(_test_pass_fraction, totals)
+        scoring_protocol = (json.dumps([TEST_PASS_FRACTION, totals], sort_keys=True), case_reward)
     clock = _SearchClock(directory / "search-clock.json", config["search_budget_seconds"])
     stop_reason = "max_rounds"
 
@@ -157,9 +168,9 @@ def _run_search(
                     root.version, dataset.task(case), log, assess=assessor, assessor_id=POLYGLOT_ASSESSOR_ID,
                     experiment_id=f"formal-root-score-{plan_id}", plan_id=plan_id,
                 )
-                baseline.append(_task_summary(run))
-                _write_json(directory / "root-scoring.json", {"cases": baseline})
-            root_score = _score(baseline, len(scoring))
+                baseline.append(run)
+                _write_json(directory / "root-scoring.json", {"cases": [_task_summary(item) for item in baseline]})
+            root_score = score_panel(baseline, case_reward)
             if search is None:
                 search = VersionTreeSearch.create(store, path, root.version.version_id, policy=policy, root_reward=root_score)
             elif search.root_version_id != root.version.version_id or search.stats(root.version.version_id).reward != root_score:
@@ -168,7 +179,7 @@ def _run_search(
                 search, runtime, log, experiment_id=_DEVELOPMENT_EXPERIMENT,
                 scoring_cases=(dataset.task(case) for case in scoring), assess=assessor,
                 assessor_id=POLYGLOT_ASSESSOR_ID, assess_effects=_effect_assessor(search, log),
-                development_assessor=development_assessor,
+                development_assessor=development_assessor, scoring_protocol=scoring_protocol,
             )
             rounds = save_progress("search")
             for index in range(len(rounds), len(schedule)):
@@ -219,6 +230,44 @@ def _freeze_config(path: Path, config: dict) -> None:
         raise ValueError("Reopen a formal lineage with its original experimental configuration.")
 
 
+def _scoring_configuration(
+    scoring: tuple[str, ...], mode: str, totals: Mapping[str, int] | None,
+) -> dict:
+    if mode == WHOLE_CASE and totals is None:
+        # Earlier lineages omitted these fields and used whole-case scoring.
+        return {}
+    if mode != TEST_PASS_FRACTION:
+        raise ValueError("Use whole_case without totals or test_pass_fraction with fixed test totals.")
+    if (not isinstance(totals, Mapping) or set(totals) != set(scoring)
+            or any(type(count) is not int or count < 1 for count in totals.values())):
+        raise ValueError("Supply one positive official test total for each online scoring case.")
+    return {"score_mode": mode, "scoring_test_totals": dict(totals)}
+
+
+def _test_pass_fraction(totals: Mapping[str, int], run: TaskRunRecord) -> float | None:
+    assessment = run.assessment
+    if (assessment is None or run.assessor_error is not None
+            or assessment.verdict not in (EffectVerdict.MET, EffectVerdict.NOT_MET)):
+        return None
+    evidence = assessment.evidence if isinstance(assessment.evidence, dict) else {}
+    status = evidence.get("status")
+    code = evidence.get("exit_code")
+    if assessment.verdict == EffectVerdict.NOT_MET and (status == "invalid" or (status == "timeout" and code == 124)):
+        return 0.0
+    if (status, code) not in (("pass", 0), ("fail", 1), ("fail", 2)) or evidence.get("stdout_truncated"):
+        return None
+    counts = evidence.get("test_counts")
+    if (not isinstance(counts, dict) or not counts
+            or any(type(count) is not int or count < 0 for count in counts.values())):
+        return None
+    total = totals[run.task.task_input["instance_id"]]
+    completed = sum(counts.get(kind, 0) for kind in ("passed", "failed", "skipped", "xfailed", "xpassed"))
+    errors = counts.get("error", 0)
+    if completed > total or (code != 2 and completed + errors < total) or (code == 2 and not errors):
+        return None
+    return counts.get("passed", 0) / total
+
+
 def _pending_step(search: VersionTreeSearch | None) -> int | None:
     if search is None:
         return None
@@ -243,17 +292,12 @@ def _task_summary(run: TaskRunRecord) -> dict:
         "assessment_status": evidence.get("status") or (observation.failure_kind if observation else None),
         "judge_image": evidence.get("image_digest"),
         "test_counts": evidence.get("test_counts"),
+        "test_exit_code": evidence.get("exit_code"),
+        "judge_stdout_truncated": evidence.get("stdout_truncated"),
         "duration_ms": observation.duration_ms if observation else None,
         "assessor_error": run.assessor_error,
         "worker_error": observation.error if observation else None,
     }
-
-
-def _score(panel: list[dict], size: int) -> float | None:
-    verdicts = [case["verdict"] for case in panel]
-    if len(verdicts) != size or any(verdict not in (EffectVerdict.MET, EffectVerdict.NOT_MET) for verdict in verdicts):
-        return None
-    return verdicts.count(EffectVerdict.MET) / size
 
 
 def _settled_rounds(
