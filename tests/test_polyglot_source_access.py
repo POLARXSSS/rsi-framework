@@ -118,9 +118,11 @@ class PolyglotSubmitTests(unittest.TestCase):
         actions = iter(({"action": "editor", "arguments": {"replacement": "    a = 1\n"}}, submit,
                         {"action": "editor", "arguments": {"replacement": "a = 1\n"}}, submit))
         requests = []
+        definitions = []
 
         def chat(messages, *, tools, tool_choice):
             requests.append(list(messages))
+            definitions.append({item["function"]["name"] for item in tools})
             return _native_reply(next(actions), f"call_{len(requests)}")
 
         with TemporaryDirectory() as temporary:
@@ -146,14 +148,16 @@ class PolyglotSubmitTests(unittest.TestCase):
             self.assertIn("unexpected indent (improvement.py, line 1)", requests[2][-1]["content"])
             self.assertIn("2 model replies remain.", requests[2][0]["content"])
             self.assertIn("This is the final model reply.", requests[3][0]["content"])
+            self.assertIn("editor", definitions[2])
+            self.assertEqual(definitions[3], {"rsi_submit", "rsi_skip"})
             self.assertEqual(len(requests), 4)
             self.assertEqual(proposal.patch, "test patch")
 
 
 class PolyglotContextTests(unittest.TestCase):
     @staticmethod
-    def _improver(chat, call_tool):
-        _, strategy = polyglot_strategies(improve_calls=None)
+    def _improver(chat, call_tool, *, improve_calls=None):
+        _, strategy = polyglot_strategies(improve_calls=improve_calls)
         namespace = {}
         exec(strategy.source, namespace)
         namespace.update(chat=chat, call_tool=call_tool, workspace_patch=lambda: "")
@@ -164,6 +168,189 @@ class PolyglotContextTests(unittest.TestCase):
         context = SimpleNamespace(work_order=order, sources=SimpleNamespace(task="", improvement=""),
                                   parent=SimpleNamespace(version_id="root-strategy"))
         return namespace, context
+
+    def test_final_call_with_empty_patch_only_offers_skip_and_rejects_bash(self):
+        action = {"action": "bash", "arguments": {"command": "ls"}}
+        definitions = []
+
+        def chat(messages, *, tools, tool_choice):
+            definitions.append({item["function"]["name"] for item in tools})
+            if len(definitions) == 2:
+                self.assertIn("The versioned workspace has no changes.", messages[0]["content"])
+            return _native_reply(action, f"bash_{len(definitions)}")
+
+        execute = Mock(return_value={"exit_code": 0, "stdout": "", "stderr": ""})
+        namespace, context = self._improver(chat, execute, improve_calls=2)
+        self.assertIsNone(namespace["propose"](context))
+        self.assertIn("bash", definitions[0])
+        self.assertEqual(definitions[1], {"rsi_skip"})
+        execute.assert_called_once_with("bash", action["arguments"])
+
+    def test_single_call_budget_allows_edit_and_submit_in_the_same_reply(self):
+        goal = {"goal": "Refine the solver", "rationale": "Adjust its strategy.", "targets": ["task_strategy"]}
+        edit = {"command": "insert", "path": "task.py", "insert_line": 0, "new_str": "# Refine the solver\n"}
+
+        def chat(messages, *, tools, tool_choice):
+            self.assertTrue({"editor", "rsi_submit"} <= {tool["function"]["name"] for tool in tools})
+            return {
+                "message": {"role": "assistant", "tool_calls": [
+                    _tool_call("editor", edit, "edit"), _tool_call("rsi_submit", goal, "submit"),
+                ]},
+                "finish_reason": "tool_calls",
+            }
+
+        with TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            for path in ("task.py", "improvement.py"):
+                (directory / path).write_text("pass\n", encoding="utf-8")
+            execute = Mock(return_value={"changed": True})
+            namespace, context = self._improver(chat, execute, improve_calls=1)
+            namespace.update(workspace_path=lambda name: directory / name, workspace_patch=lambda: "delta")
+            self.assertEqual(namespace["propose"](context).patch, "delta")
+            execute.assert_called_once_with("editor", edit)
+
+    def test_renamed_scratch_loop_restricts_bash_and_allows_editing_and_submit(self):
+        def scratch(index):
+            path = f"/tmp/exercise_{index}.py"
+            command = f"cat > {path} <<'PY'\nprint(37)\nPY\npython {path}"
+            return {"action": "bash", "arguments": {"command": command}}
+
+        edit = {"action": "editor", "arguments": {"command": "insert", "path": "task.py",
+                                                 "insert_line": 1, "new_str": "# Refine the solver\n"}}
+        submit = {"action": "submit", "goal": "Refine the solver", "rationale": "Update its strategy.",
+                  "targets": ["task_strategy"]}
+        actions = iter((scratch(1), scratch(2), scratch(3), edit, submit))
+        definitions = []
+        dispatched = []
+
+        def chat(messages, *, tools, tool_choice):
+            definitions.append({item["function"]["name"] for item in tools})
+            return _native_reply(next(actions), f"cycle_{len(definitions)}")
+
+        with TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            original = "pass\n"
+            for name in ("task.py", "improvement.py"):
+                (directory / name).write_text(original, encoding="utf-8")
+
+            def execute(name, arguments):
+                dispatched.append((name, arguments))
+                if name == "editor":
+                    (directory / "task.py").write_text(arguments["new_str"] + original, encoding="utf-8")
+                    return {"changed": True}
+                return {"exit_code": 0, "stdout": "37\n", "stderr": ""}
+
+            def patch():
+                return "test patch" if (directory / "task.py").read_text(encoding="utf-8") != original else ""
+
+            namespace, context = self._improver(chat, execute, improve_calls=5)
+            namespace.update(workspace_path=lambda name: directory / name, workspace_patch=patch)
+            proposal = namespace["propose"](context)
+
+        self.assertEqual(proposal.patch, "test patch")
+        self.assertEqual([name for name, _ in dispatched], ["bash", "bash", "bash", "editor"])
+        self.assertTrue(all("bash" in catalog for catalog in definitions[:3]))
+        self.assertNotIn("bash", definitions[3])
+        self.assertIn("editor", definitions[3])
+        self.assertEqual(definitions[4], {"rsi_submit", "rsi_skip"})
+
+    def test_editing_phase_reserves_replies_without_bash_even_for_distinct_commands(self):
+        definitions = []
+
+        def chat(messages, *, tools, tool_choice):
+            definitions.append({item["function"]["name"] for item in tools})
+            number = len(definitions)
+            if number == 5:
+                self.assertIn("_solve_workspace_task", messages[0]["content"])
+            if number == 6:
+                self.assertIn("Use only tools supplied for this stage.", messages[-1]["content"])
+                return _native_reply({"action": "skip"}, "skip")
+            action = {"action": "bash", "arguments": {"command": f"echo {number}"}}
+            return _native_reply(action, f"command_{number}")
+
+        execute = Mock(return_value={"exit_code": 0, "stdout": "", "stderr": ""})
+        namespace, context = self._improver(chat, execute, improve_calls=8)
+        self.assertIsNone(namespace["propose"](context))
+        self.assertEqual(execute.call_count, 4)
+        self.assertTrue(all("bash" in catalog for catalog in definitions[:4]))
+        self.assertTrue(all("editor" in catalog and "bash" not in catalog for catalog in definitions[4:]))
+
+    def test_failed_budget_submission_can_select_and_submit_a_solver_tail_policy(self):
+        source = dedent('''\
+            def _solve_workspace_task(public, tools, limits):
+                calls = limits["max_model_calls"]
+                definitions = tools
+                submit = "task_submit"
+                messages = []
+                for index in range(calls):
+                    try:
+                        chat([], tools=definitions)
+                    except ValueError:
+                        pass
+                return public
+            ''')
+        policy = {"action": "rsi_propose_solver_policy", "goal": "Improve draft selection",
+                  "rationale": "Inspect the available draft.", "repair_calls": 1, "validation_focus": "boundaries"}
+        requests = []
+
+        def chat(messages, *, tools, tool_choice):
+            requests.append(messages)
+            number = len(requests)
+            if number <= 3:
+                action = {"action": "bash", "arguments": {"command": f"echo {number}"}}
+            elif number == 4:
+                catalog = {tool["function"]["name"]: tool["function"] for tool in tools}
+                self.assertEqual(set(catalog), {"rsi_propose_solver_policy", "rsi_skip"})
+                self.assertEqual(catalog["rsi_propose_solver_policy"]["parameters"]["properties"]["repair_calls"]["enum"],
+                                 [0, 1, 2])
+                self.assertIn(f"```python\n{source.rstrip()}\n```", messages[1]["content"])
+                self.assertEqual(len(messages), 2)
+                action = {**policy, "repair_calls": 3}
+            else:
+                self.assertIn("Choose 0, 1, or 2 repair calls", messages[-1]["content"])
+                action = policy
+            return _native_reply(action, f"focus_{number}")
+
+        with TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            (directory / "task.py").write_text(source, encoding="utf-8")
+            (directory / "improvement.py").write_text("pass\n", encoding="utf-8")
+
+            def execute(name, args):
+                if name == "editor":
+                    self.assertEqual((args["command"], args["path"], args["insert_line"]), ("insert", "task.py", 6))
+                    lines = source.splitlines(keepends=True)
+                    lines.insert(args["insert_line"], args["new_str"])
+                    (directory / "task.py").write_text("".join(lines), encoding="utf-8")
+                    return {"changed": True}
+                return {"exit_code": 0, "stdout": "", "stderr": ""}
+
+            namespace, context = self._improver(chat, execute, improve_calls=8)
+            context.work_order.feedback = {
+                "assessment": {"verdict": "not_met", "evidence": {"test_counts": {"failed": 2}}},
+                "trajectory": {"recent": [{"kind": "submission", "reason": "model_call_budget"}]},
+            }
+            context.sources.task = source
+            namespace.update(workspace_path=lambda name: directory / name, workspace_patch=Mock(side_effect=["", "delta"]))
+            proposal = namespace["propose"](context)
+            candidate = (directory / "task.py").read_text(encoding="utf-8")
+            self.assertEqual(proposal.patch, "delta")
+            self.assertEqual(proposal.decision.targets, ("task_strategy",))
+            self.assertIn("Repair calls: 1.", proposal.rationale)
+            self.assertIn("Validation focus: boundaries.", proposal.rationale)
+            self.assertEqual(len(requests), 5)
+        selected_tools = []
+        executable = {"chat": lambda messages, *, tools: selected_tools.append(
+            tuple(tool["function"]["name"] for tool in tools)
+        )}
+        exec(candidate, executable)
+        full = ("task_write", "task_check", "task_submit")
+        definitions = [{"function": {"name": name}} for name in full]
+        executable["_solve_workspace_task"]({}, definitions, {"max_model_calls": 4})
+        self.assertEqual(selected_tools, [full, full, ("task_write", "task_submit"), ("task_submit",)])
+        selected_tools.clear()
+        executable["_solve_workspace_task"]({}, definitions, {"max_model_calls": 1})
+        self.assertEqual(selected_tools, [full])
 
     def test_virtual_reads_offer_the_correct_tool_for_each_id(self):
         run_id = "a" * 32
