@@ -13,7 +13,9 @@ from unittest.mock import patch
 
 from rsi_framework.attempt_log import AttemptLog, AttemptStatus
 from rsi_framework.core import Proposal, TaskRequest
-from rsi_framework.docker_runtime import DockerExecutionError, DockerStrategyRuntime, FatalImproverError, _WorkerImage
+from rsi_framework.docker_runtime import (
+    DockerExecutionError, DockerStrategyRuntime, FatalImproverError, ImproverStalledNoNewEvidence, _WorkerImage,
+)
 from rsi_framework.effect_evidence import EffectAssessment, EffectVerdict, TaskAssessment
 from rsi_framework.git_store import GitVersionStore, StrategySource
 from rsi_framework.polyglot_formal_search import _freeze_checkpoints
@@ -131,12 +133,15 @@ class SearchRoundFailureTests(unittest.TestCase):
             raise DockerExecutionError(result.stderr.decode("utf-8", errors="replace"))
         return result.stdout
 
-    def test_fatal_strategy_is_removed_but_history_service_failure_can_retry(self):
+    def test_only_fatal_strategy_errors_remove_the_parent(self):
         for source, fatal, error_type in (
             ("def propose(context): return undefined_name\n", True, FatalImproverError),
             ("from rsi_framework.core import HistoryQueryError\n"
              "def propose(context): raise HistoryQueryError('Model service unavailable')\n",
              False, DockerExecutionError),
+            ("from rsi_framework.core import ImproverStalledNoNewEvidence\n"
+             "def propose(context): raise ImproverStalledNoNewEvidence('Repeated tool call')\n",
+             False, ImproverStalledNoNewEvidence),
         ):
             with self.subTest(error=error_type.__name__), TemporaryDirectory() as temporary:
                 directory = Path(temporary)

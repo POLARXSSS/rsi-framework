@@ -4,6 +4,7 @@ import json
 import sys
 from contextlib import redirect_stdout
 from dataclasses import asdict
+from functools import partial
 from traceback import format_exception
 from types import ModuleType
 from typing import BinaryIO
@@ -169,7 +170,17 @@ class _HistoryClient:
 
 def _write_json(writer: BinaryIO, value: JsonValue) -> None:
     encoded = json.dumps(value, allow_nan=False, ensure_ascii=False).encode("utf-8")
-    writer.write(encoded + b"\n")
+    _write_frame(writer, encoded + b"\n")
+
+
+def _write_frame(writer: BinaryIO, frame: bytes) -> None:
+    # The worker runs with unbuffered stdout, which can report a short write.
+    remaining = memoryview(frame)
+    while remaining:
+        written = writer.write(remaining)
+        if not written:
+            raise OSError("Worker protocol write made no progress.")
+        remaining = remaining[written:]
     writer.flush()
 
 
@@ -248,7 +259,7 @@ def main() -> None:
 
     module = ModuleType("rsi_candidate")
     sys.modules[module.__name__] = module
-    with (redirect_stdout(sys.stderr), _capture_steps(writer if trace_enabled else None),
+    with (redirect_stdout(sys.stderr), _capture_steps(partial(_write_frame, writer) if trace_enabled else None),
           _install_model(history.chat if history is not None and request.get("model") is not None else None),
           _install_workspace(request.get("workspace_v1")),
           install_task_workspace(task_files, record_trajectory, task_output_limit),

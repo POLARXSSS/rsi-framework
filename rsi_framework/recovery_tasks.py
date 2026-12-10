@@ -26,7 +26,7 @@ class TaskRecoveryMixin:
     def _start_task_plan(
         self, log: AttemptLog, version: AgentVersion, task: TaskRequest, *,
         assess: _TaskAssessor | None, assessor_id: str | None, experiment_id: str | None,
-        plan_id: str | None = None,
+        plan_id: str | None = None, isolate_history: bool = False,
     ) -> TaskRunRecord:
         archived = self._store.load(version.version_id)
         task = TaskRequest(**asdict(task))
@@ -37,15 +37,20 @@ class TaskRecoveryMixin:
         })
         if plan is not None:
             cases = plan.config["cases"]
-            if len(cases) != 1 or TaskRequest(**cases[0]["task"]).case_key != task.case_key:
+            if (len(cases) != 1 or TaskRequest(**cases[0]["task"]).case_key != task.case_key
+                    or bool(plan.config.get("isolate_history")) != isolate_history):
                 raise ValueError("This recovery plan belongs to a different task case.")
         else:
             with TemporaryDirectory(prefix="rsi-task-history-") as directory:
-                snapshot = log.snapshot(Path(directory) / "history.sqlite3")
+                path = Path(directory) / "history.sqlite3"
+                # Independent evaluation cases start without any usable history.
+                snapshot = AttemptLog(path) if isolate_history else log.snapshot(path)
                 config = self._task_plan_config(
                     snapshot, archived, [(task, None)], experiment_id=experiment_id, assessor_id=assessor_id,
                 )
                 config["assess"] = assess is not None
+                if isolate_history:
+                    config["isolate_history"] = True
                 plan = journal.create("task", config, snapshot=snapshot, plan_id=plan_id)
         with journal.claim(plan.plan_id) as claimed:
             return self._resume_task_plan(log, journal, claimed, assess, assessor_id=assessor_id)

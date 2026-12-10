@@ -257,8 +257,10 @@ _IMPROVER = '''\
 # decision and testable expected effects. Return None when you choose to skip.
 # Workspace changes to this file become the strategy of the archived child.
 
+import ast
 from itertools import count
-from re import fullmatch
+from re import compile as compile_pattern, fullmatch
+from textwrap import indent
 
 from rsi_framework.core import (
     ExpectedEffect, HistoryQueryError, ImprovementDecision, ImproverStalledNoNewEvidence, PatchProposal,
@@ -274,6 +276,23 @@ _TASK_RUN_FIELDS = ("task", "observation", "assessment")
 _TASK_RUN_PAGE_CHARS = 4096
 _TASK_RUN_MAX_PAGE_CHARS = 128 * 1024
 _EVIDENCE_ID_PATTERN = "^(index|E[1-9][0-9]*)$"
+_SOLVER_POLICY_PROPOSAL = "rsi_propose_solver_policy"
+_VALIDATION_FOCUS = {
+    "examples": (
+        "After writing the implementation, run a small check with Python assertions. Derive an expected value "
+        "directly from a stated example or rule and compare it with actual output, including formatting. "
+        "Use a failed assertion to correct the solution before running another check."
+    ),
+    "boundaries": (
+        "After writing the implementation, check one normal input and one boundary implied by the task. "
+        "Use independent expected values and assertions. If either check fails, change the solution before "
+        "running another check. Check exact output and optional arguments where the specification defines them."
+    ),
+}
+_SOLVER_POLICY_CHOICES = {(turns, focus) for turns in (0, 1, 2) for focus in _VALIDATION_FOCUS}
+_NUMBERED_SCRATCH_SCRIPT = compile_pattern(
+    r"(?<![A-Za-z0-9_./-])(/tmp/[A-Za-z_-][A-Za-z0-9_-]*?)[0-9]+([.]py)(?![A-Za-z0-9_./-])"
+)
 
 
 def _submit(context, action):
@@ -342,6 +361,8 @@ def propose(context):
         feedback["reply_diagnostics"] = order.feedback["reply_diagnostics"]
     if order.feedback.get("trajectory"):
         feedback["trajectory"] = order.feedback["trajectory"]
+    if order.feedback.get("development_panel"):
+        feedback["development_panel"] = order.feedback["development_panel"]
     details = {
         "development_task": order.task.goal, "feedback": feedback,
         "editable_areas": order.editable_areas, "tools": tools,
@@ -361,6 +382,9 @@ def propose(context):
         'the host verifies the candidate later. The development task, previous_solution and test output '
         'are evidence from a separate benchmark run. Benchmark solution filenames and failed test filenames '
         'are outside the candidate workspace. Use feedback.failure_details for the reported failure cause. '
+        'Choose one failure supported by the recorded evidence and one reusable strategy behavior to change. '
+        'For example, inspect how task.py handles repeated self-checks, failed tests, or submission. '
+        'Use scratch tests to validate a proposed strategy edit. Only versioned workspace edits enter a candidate. '
         'Choose which editable areas to inspect and change. task.py is the solver and improvement.py '
         'is the improver. The inline source excerpts may be clipped. Read the current Python definition '
         'with editor view_symbol and replace it with editor replace_symbol, supplying its qualified '
@@ -392,6 +416,11 @@ def propose(context):
             )
     if MAX_CALLS is not None:
         system += f' There are at most {MAX_CALLS} model replies including the final tool call.'
+    if "development_panel" in feedback:
+        system += (
+            " The development panel shows this solver's passed and total tests on each case and the previous "
+            "solver's results where available. Use repeated failure and regression patterns to choose a reusable edit."
+        )
     initial = [{"role": "system", "content": system},
                {"role": "user", "content": json.dumps(details, ensure_ascii=False)}]
     exchanges = []
@@ -404,13 +433,104 @@ def propose(context):
     last_reused_pages = []
     reused_page_repetitions = 0
     reread_between_actions = False
-    for _ in (count() if MAX_CALLS is None else range(MAX_CALLS)):
+    closing_definitions = [item for item in definitions if item["function"]["name"] in (submit_name, skip_name)]
+    no_bash_definitions = [item for item in definitions if item["function"]["name"] != "bash"]
+    editing_turns = min(MAX_CALLS // 2, MAX_CALLS - 3) if MAX_CALLS is not None else 0
+    restrict_bash = False
+    exact_edit = None
+    for index in (count() if MAX_CALLS is None else range(MAX_CALLS)):
+        remaining = None if MAX_CALLS is None else MAX_CALLS - index
+        editing_phase = remaining is not None and remaining <= editing_turns
+        closing_phase = remaining == 1 and MAX_CALLS > 1
+        if editing_turns > 1 and remaining == MAX_CALLS - 3:
+            exact_edit = _focus_solver_edit(feedback, sources.task, tools.get("editor"))
+            if exact_edit is not None:
+                try:
+                    if workspace_patch().strip():
+                        exact_edit = None
+                except (OSError, RuntimeError, ValueError):
+                    exact_edit = None
+            if exact_edit is not None:
+                archived_policies = _archived_solver_policies(context)
+                if _SOLVER_POLICY_CHOICES <= archived_policies | {exact_edit[-1]}:
+                    exact_edit = None
+            if exact_edit is not None:
+                edit_definition, brief, insert_line, loop_index, indentation, current_policy = exact_edit
+                if archived_policies:
+                    archived_choices = [
+                        {"repair_calls": turns, "validation_focus": focus} for turns, focus in sorted(archived_policies)
+                    ]
+                    brief += (
+                        "\\n\\nThese choices were already archived from the current parent. "
+                        "Choose different settings.\\n" + json.dumps(archived_choices, ensure_ascii=False)
+                    )
+                instructions = (
+                    "Choose a small reusable solver policy that addresses the observed budget failure. "
+                    if current_policy is None else
+                    "Replace the current solver policy with a different policy justified by the recorded failure. "
+                )
+                initial = [
+                    {"role": "system", "content": instructions + (
+                        f"{_SOLVER_POLICY_PROPOSAL} proposes and submits the chosen policy as a change in task.py. "
+                        "Choose how to validate the first draft and reserve zero, one, or two repair calls "
+                        "before the final submission call. Explain why those choices fit the evidence. "
+                        f"Call {skip_name} if the diagnostic does not justify any edit."
+                    )},
+                    {"role": "user", "content": brief},
+                ]
+                system = initial[0]["content"]
+                exchanges.clear()
+                evidence_archive = _AttemptEvidence()
+                archived = {"count": 0, "evidence_ids": {}}
+                last_signature = None
+                last_patch_fingerprint = None
+                repetitions = repeated_read_batches = reused_page_repetitions = 0
+                last_reused_pages = []
+                reread_between_actions = False
+        request_definitions = no_bash_definitions if restrict_bash or editing_phase else definitions
+        if exact_edit is not None:
+            request_definitions = [
+                edit_definition, *(item for item in closing_definitions if item["function"]["name"] == skip_name),
+            ]
+        if closing_phase and exact_edit is None:
+            request_definitions = closing_definitions
+            notice = f" This is the final model reply. Call {submit_name} with ready workspace edits or {skip_name}."
+            try:
+                empty_patch = not workspace_patch().strip()
+            except (OSError, RuntimeError, ValueError):
+                empty_patch = False
+            if empty_patch:
+                request_definitions = [item for item in closing_definitions if item["function"]["name"] == skip_name]
+                notice = f" This is the final model reply. The versioned workspace has no changes. Call {skip_name}."
+        elif remaining is not None and remaining <= MAX_CALLS // 2:
+            notice = (
+                f" {remaining} model replies remain. Choose one reusable behavior supported by the feedback. "
+                "Use editor view_symbol on the relevant strategy function, then edit and check it. "
+                f"Call {skip_name} if no strategy change is justified."
+            )
+            if exact_edit is not None:
+                notice = (
+                    f" {remaining} model replies remain. Choose a solver policy with {_SOLVER_POLICY_PROPOSAL} or {skip_name}."
+                )
+            elif editing_phase:
+                notice += (
+                    " The editing phase has begun. For a behavior in the solver's tool loop, "
+                    "inspect task.py symbol _solve_workspace_task, then use editor replace_symbol "
+                    "on the smallest relevant definition. The host reruns the original case after submission."
+                )
+        else:
+            notice = ""
+        if restrict_bash and not closing_phase and exact_edit is None:
+            notice += " The scratch script repeated without new evidence. Use the editor or saved evidence to proceed."
+        allowed_names = {item["function"]["name"] for item in request_definitions}
         while True:
             messages = _context_messages(
                 initial, exchanges, archived, context.parent.version_id, evidence_archive, evidence_name,
             )
+            if notice:
+                messages[0] = {"role": "system", "content": system + notice}
             try:
-                response = chat(messages, tools=definitions, tool_choice="required")
+                response = chat(messages, tools=request_definitions, tool_choice="required")
             except ModelContextBudgetError:
                 if not _compact_exchanges(exchanges, archived):
                     raise
@@ -422,8 +542,13 @@ def propose(context):
         repeated_reads = []
         reused_pages = []
         progress = False
+        numbered_scratch = False
         try:
             assistant, calls = _action_calls(response)
+            if closing_phase and len(calls) != 1:
+                raise ValueError("The final reply must contain exactly one closing tool call.")
+            if request_definitions is not definitions and any(name not in allowed_names for _, name, _ in calls):
+                raise ValueError("Use only tools supplied for this stage.")
         except ValueError as error:
             notice = f"Invalid tool-call batch: {error} Use the supplied tool definitions."
             if exchanges and exchanges[-1]["invalid"]:
@@ -443,6 +568,12 @@ def propose(context):
                     notice = f"Call {skip_name} with an empty JSON object (no arguments)."
                 elif name == submit_name:
                     proposal, notice = _try_submit(context, arguments)
+                    if proposal is not None:
+                        return proposal
+                elif exact_edit is not None and name == _SOLVER_POLICY_PROPOSAL:
+                    proposal, notice = _propose_solver_policy(
+                        context, arguments, insert_line, loop_index, indentation, current_policy, archived_policies,
+                    )
                     if proposal is not None:
                         return proposal
                 elif name == evidence_name:
@@ -492,7 +623,9 @@ def propose(context):
                     notice = "Call a listed tool with arguments matching its definition."
                 exchange_messages.append({"role": "tool", "tool_call_id": call_id, "content": notice})
                 if reused_page is None:
-                    signature.append((name, arguments, notice))
+                    action = _repetition_signature(name, arguments, notice)
+                    numbered_scratch = numbered_scratch or action[1] is not arguments
+                    signature.append(action)
                 else:
                     reused_pages.append(reused_page)
 
@@ -541,8 +674,13 @@ def propose(context):
                     raise ImproverStalledNoNewEvidence(
                         "The same tool action and previously shown evidence repeated without progress."
                     )
-                raise RuntimeError("The improver repeated the same tool call or format error without progress.")
+                raise ImproverStalledNoNewEvidence(
+                    "The improver repeated the same tool call or format error without progress."
+                )
             if repetitions == 2:
+                if numbered_scratch and "editor" in tools:
+                    # Leave a chance to turn the existing evidence into a versioned edit.
+                    restrict_bash = True
                 notice = "That action repeated without progress."
                 if evidence_ids:
                     identifiers = ", ".join(dict.fromkeys(evidence_ids))
@@ -554,6 +692,216 @@ def propose(context):
             "messages": exchange_messages, "editor_calls": editor_calls, "evidence_ids": evidence_ids, "invalid": invalid,
         })
     return None
+
+
+def _focus_solver_edit(feedback, source, editor):
+    if not editor or feedback["verdict"] != "not_met":
+        return None
+    recent = (feedback.get("trajectory") or {}).get("recent") or []
+    submission_reasons = {
+        event.get("reason")
+        for event in recent
+        if event.get("kind") == "submission"
+    }
+    if not submission_reasons.intersection(("model_call_budget", "submitted")):
+        return None
+    editor_parameters = editor.get("parameters", {}).get("properties", {})
+    editor_commands = editor_parameters.get("command", {}).get("enum", ())
+    try:
+        definitions = ast.parse(source).body
+    except (SyntaxError, TypeError, ValueError):
+        return None
+    solver = next((node for node in definitions
+                   if isinstance(node, ast.FunctionDef) and node.name == "_solve_workspace_task"), None)
+    if solver is None:
+        return None
+    loop = next((node for node in solver.body if isinstance(node, ast.For) and isinstance(node.target, ast.Name)
+                 and ast.unparse(node.iter) == "range(calls)"), None)
+    if loop is None:
+        return None
+    request = next((statement for statement in loop.body if isinstance(statement, ast.Try) and any(
+        isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "chat"
+        and any(keyword.arg == "tools" and ast.unparse(keyword.value) == "definitions" for keyword in node.keywords)
+        for node in ast.walk(statement)
+    )), None)
+    excerpt = ast.get_source_segment(source, solver)
+    if request is None or not excerpt or len(excerpt) > 10000:
+        return None
+    insert_line = request.lineno - 1
+    definition_writes = [
+        node for node in ast.walk(loop)
+        if isinstance(node, ast.Name) and node.id == "definitions" and isinstance(node.ctx, ast.Store)
+    ]
+    current_policy = None
+    if definition_writes:
+        if "str_replace" not in editor_commands:
+            return None
+        current_policy = _existing_solver_policy(source, request, loop.target.id, definition_writes)
+        if current_policy is None:
+            return None
+    elif "model_call_budget" not in submission_reasons or "insert" not in editor_commands:
+        return None
+    definition = {"type": "function", "function": {
+        "name": _SOLVER_POLICY_PROPOSAL,
+        "description": "Submit a solver policy for independent self-tests, draft repair, and final submission.",
+        "strict": True, "parameters": {
+            "type": "object", "additionalProperties": False,
+            "properties": {
+                "repair_calls": {
+                    "type": "integer", "enum": [0, 1, 2],
+                    "description": "Number of turns limited to reviewing and correcting the draft before submission.",
+                },
+                "validation_focus": {
+                    "type": "string", "enum": list(_VALIDATION_FOCUS),
+                    "description": "Use assertions about stated examples or add a specification-derived boundary.",
+                },
+                "goal": {"type": "string", "minLength": 1, "maxLength": 200},
+                "rationale": {"type": "string", "minLength": 1, "maxLength": 500},
+            },
+            "required": ["repair_calls", "validation_focus", "goal", "rationale"],
+        },
+    }}
+    diagnostics = {
+        "official_development_verdict": feedback["verdict"],
+        "test_counts": feedback.get("test_counts"),
+        "recent_solver_events": [
+            {key: event[key] for key in ("kind", "reason", "exit_code") if key in event}
+            for event in recent
+        ],
+        "observed_solver_behavior": (
+            "The solver exhausted its workspace calls and automatically submitted the last available draft, "
+            "which failed the official tests."
+        ),
+        "policy_effect": (
+            "The first reply gets a validation instruction using task examples or a boundary. For a multi-call "
+            "budget, the final model reply selects task_submit. Each reserved repair reply "
+            "can read the draft or prior check output, edit the solution, or submit. Early replies keep the "
+            "regular tools. One-call budgets and automatic submission still work."
+        ),
+    }
+    if current_policy is not None:
+        turns, focus = current_policy
+        diagnostics.update(
+            current_policy={"repair_calls": turns, "validation_focus": focus},
+            submission_reason=next(
+                event["reason"] for event in reversed(recent)
+                if event.get("kind") == "submission" and event.get("reason") in ("model_call_budget", "submitted")
+            ),
+            failed_tests=(feedback.get("failed_tests") or [])[:5],
+            failure_details=(feedback.get("failure_details") or [])[:5],
+            observed_solver_behavior=(
+                "The solver submitted a draft with this policy and failed the official tests. "
+                "Choose different settings only when the submission and test evidence justify them."
+            ),
+        )
+    if "development_panel" in feedback:
+        diagnostics["development_panel"] = feedback["development_panel"]
+    brief = (
+        json.dumps(diagnostics, ensure_ascii=False)
+        + "\\n\\nCurrent _solve_workspace_task definition\\n```python\\n"
+        + excerpt + "\\n```"
+    )
+    return definition, brief, insert_line, loop.target.id, request.col_offset, current_policy
+
+
+def _existing_solver_policy(source, request, loop_index, definition_writes):
+    lines = source.splitlines(keepends=True)
+    for turns in (0, 1, 2):
+        for focus in _VALIDATION_FOCUS:
+            block = _solver_policy_block(loop_index, request.col_offset, turns, focus)
+            first_line = request.lineno - block.count("\\n")
+            if (first_line > 0
+                    and "".join(lines[first_line - 1:request.lineno - 1]) == block
+                    and source.count(block) == 1
+                    and all(first_line <= node.lineno < request.lineno for node in definition_writes)):
+                return turns, focus
+    return None
+
+
+def _solver_policy_block(loop_index, indentation, turns, focus):
+    block = (
+        f"if {loop_index} == 0:\\n"
+        f"    messages.append({{'role': 'user', 'content': {_VALIDATION_FOCUS[focus]!r}}})\\n"
+        f"if calls > 1 and {loop_index} == calls - 1:\\n"
+        "    definitions = [tool for tool in definitions if tool['function']['name'] == submit]\\n"
+    )
+    if turns:
+        block += (
+            f"elif calls > 1 and 0 < calls - 1 - {loop_index} <= {turns}:\\n"
+            "    definitions = [tool for tool in definitions if tool['function']['name'] in "
+            "('task_read', 'task_write', 'task_check_output', submit)]\\n"
+            "    messages.append({'role': 'user', 'content': 'Review the current draft and earlier check "
+            "output. Correct a concrete issue before the final submission.'})\\n"
+        )
+    return indent(block, " " * indentation)
+
+
+def _solver_policy_prefix(turns, focus):
+    return f"Validation focus: {focus}. Repair calls: {turns}. "
+
+
+def _archived_solver_policies(context):
+    list_attempts = getattr(getattr(context, "history", None), "list_attempts", None)
+    if not callable(list_attempts):
+        return set()
+    try:
+        records = list_attempts(parent_version_id=context.parent.version_id, status="archived", limit=20)
+    except (HistoryQueryError, OSError, TypeError, ValueError):
+        return set()
+    if not isinstance(records, list):
+        return set()
+    rationales = [
+        row["rationale"] for row in records
+        if isinstance(row, dict) and isinstance(row.get("rationale"), str) and row.get("child_version_id")
+    ]
+    return {
+        (turns, focus) for turns, focus in _SOLVER_POLICY_CHOICES
+        if any(rationale.startswith(_solver_policy_prefix(turns, focus)) for rationale in rationales)
+    }
+
+
+def _propose_solver_policy(
+    context, arguments, insert_line, loop_index, indentation, current_policy, archived_policies=frozenset(),
+):
+    turns = arguments.get("repair_calls")
+    focus = arguments.get("validation_focus")
+    goal, rationale = arguments.get("goal"), arguments.get("rationale")
+    if (arguments.keys() != {"repair_calls", "validation_focus", "goal", "rationale"}
+            or type(turns) is not int or turns not in (0, 1, 2)
+            or not isinstance(focus, str) or focus not in _VALIDATION_FOCUS
+            or not all(isinstance(value, str) and value.strip() for value in (goal, rationale))):
+        return None, "Choose 0, 1, or 2 repair calls and an allowed validation focus, then supply a nonblank goal and rationale."
+    if (turns, focus) == current_policy:
+        return None, "This is the current solver policy. Choose different settings or skip."
+    if (turns, focus) in archived_policies:
+        return None, "This solver policy was already archived from the current parent. Choose different settings or skip."
+    new_block = _solver_policy_block(loop_index, indentation, turns, focus)
+    if current_policy is None:
+        edit = {"command": "insert", "path": "task.py", "insert_line": insert_line, "new_str": new_block}
+    else:
+        edit = {"command": "str_replace", "path": "task.py", "new_str": new_block,
+                "old_str": _solver_policy_block(loop_index, indentation, *current_policy)}
+    try:
+        call_tool("editor", edit)
+    except (OSError, RuntimeError, ValueError, TypeError) as error:
+        return None, f"Solver policy edit failed: {error}"
+    return _try_submit(context, {
+        "goal": goal[:200],
+        "rationale": _solver_policy_prefix(turns, focus) + rationale[:480],
+        "targets": ["task_strategy"],
+    })
+
+
+def _repetition_signature(name, arguments, notice):
+    command = arguments.get("command")
+    if name == "bash" and isinstance(command, str) and "/tmp/" in command:
+        matches = list(_NUMBERED_SCRATCH_SCRIPT.finditer(command))
+        if len(matches) >= 2 and len({match[0] for match in matches}) == 1:
+            match = matches[0]
+            normalized_path = match[1] + "#" + match[2]
+            normalized_command = _NUMBERED_SCRATCH_SCRIPT.sub(lambda _: normalized_path, command)
+            return name, {**arguments, "command": normalized_command}, notice.replace(match[0], normalized_path)
+    return name, arguments, notice
 
 
 def _history_fields(history_tool):

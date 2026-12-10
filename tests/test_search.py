@@ -1,7 +1,8 @@
+import sqlite3
+import unittest
 from difflib import unified_diff
 from pathlib import Path
 from tempfile import TemporaryDirectory
-import unittest
 
 from rsi_framework.core import PatchProposal
 from rsi_framework.git_store import GitVersionStore, PatchRejectedError, StrategySource
@@ -20,10 +21,10 @@ class VersionTreeSearchTests(unittest.TestCase):
         )
         self.root_id = root.version.version_id
 
-    def make_search(self, *, root_reward=None, **policy):
+    def make_search(self, *, root_reward=None, root_whole_case_reward=None, filename="search.sqlite", **policy):
         return VersionTreeSearch.create(
-            self.store, self.directory / "search.sqlite", self.root_id,
-            policy=SearchPolicy(**policy), root_reward=root_reward,
+            self.store, self.directory / filename, self.root_id,
+            policy=SearchPolicy(**policy), root_reward=root_reward, root_whole_case_reward=root_whole_case_reward,
         )
 
     def archive_proposal(self, parent_id, label):
@@ -37,9 +38,10 @@ class VersionTreeSearchTests(unittest.TestCase):
         child = self.store.create_child(PatchProposal(parent_id, f"Preset candidate {label}", patch))
         return child.version.version_id
 
-    def finish_preset(self, search, step, label, reward):
+    def finish_preset(self, search, step, label, reward, *, whole_case_reward=None):
         child_id = self.archive_proposal(step.parent_version_id, label)
-        result = search.finish_step(step.step_id, child_version_id=child_id, reward=reward)
+        result = search.finish_step(step.step_id, child_version_id=child_id, reward=reward,
+                                    whole_case_reward=whole_case_reward)
         self.assertEqual(result.child_version_id, child_id)
         return child_id
 
@@ -122,9 +124,10 @@ class VersionTreeSearchTests(unittest.TestCase):
         result = search.finish_step(step.step_id, child_version_id=child_id, reward=0.75)
         self.assertEqual(search.finish_step(step.step_id, child_version_id=child_id, reward=0.75), result)
         duplicate_step = search.next_step()
-        duplicate = search.finish_step(duplicate_step.step_id, child_version_id=child_id)
+        duplicate = search.finish_step(duplicate_step.step_id, child_version_id=child_id, whole_case_reward=0.75)
         self.assertIsNone(duplicate.child_version_id)
         self.assertEqual(duplicate.duplicate_version_id, child_id)
+        self.assertIsNone(duplicate.whole_case_reward)
         self.assertEqual(search.stats(self.root_id).children, (child_id,))
         self.assertEqual(search.stats(child_id).samples, 1)
         self.assertEqual(search.stats(child_id).reward, 0.75)
@@ -144,13 +147,82 @@ class VersionTreeSearchTests(unittest.TestCase):
         self.assertEqual(search.stats(child_id).samples, 0)
         self.assertEqual(search.best_version().reward, 0.50)
 
-        scored = search.record_reward(step.step_id, 0.82)
+        scored = search.record_reward(step.step_id, 0.82, whole_case_reward=0.75)
         self.assertEqual(search.record_reward(step.step_id, 0.82), scored)
         with self.assertRaises(ValueError):
             search.record_reward(step.step_id, 0.81)
+        with self.assertRaises(ValueError):
+            search.record_reward(step.step_id, 0.82, whole_case_reward=0.74)
         self.assertEqual(search.history(), (empty, scored))
         self.assertEqual(search.stats(self.root_id).samples, 1)
+        self.assertEqual(search.stats(child_id).whole_case_reward, 0.75)
         self.assertEqual(search.best_version().version_id, child_id)
+
+    def test_batch_reservations_survive_reopen_and_settle_in_order(self):
+        search = self.make_search(exploration_interval=100)
+        initial = search.reserve_for_batch(3, 2)
+        self.assertEqual([(step.step_id, step.path, step.phase) for step in initial], [
+            (1, (self.root_id,), SearchPhase.ROOT), (2, (self.root_id,), SearchPhase.ROOT),
+        ])
+        # The second worker can finish first, but its result cannot enter the tree first.
+        second_child = self.archive_proposal(self.root_id, "second")
+        with self.assertRaisesRegex(ValueError, "reservation order"):
+            search.finish_step(2, child_version_id=second_child, reward=0.5)
+        self.assertEqual(search.history(), ())
+        self.assertEqual(search.stats(self.root_id).visits, 0)
+        search = VersionTreeSearch(self.store, search.path)
+        self.assertEqual(search.pending_steps(), initial)
+        self.assertEqual(search.reserve_for_batch(1, 5), initial)
+        self.assertEqual(search.next_step(), initial[0])
+
+        first_child = self.finish_preset(search, initial[0], "first", 0.9)
+        search = VersionTreeSearch(self.store, search.path)
+        self.assertEqual(search.reserve_for_batch(3, 5), initial[1:])
+        search.finish_step(2, child_version_id=second_child, reward=0.5)
+        self.assertEqual(search.reserve_for_batch(3, 2), ())
+
+        followup = search.reserve_for_batch(3, 4)
+        self.assertEqual([(step.step_id, step.parent_version_id) for step in followup],
+                         [(3, first_child), (4, second_child)])
+        self.assertEqual(search.pending_steps(), followup)
+        self.assertEqual(search.stats(self.root_id).visits, 2)
+        self.assertEqual(search.stats(first_child).visits, 1)
+        self.assertEqual(search.stats(second_child).visits, 1)
+
+    def test_whole_case_reward_breaks_only_measured_uct_ties(self):
+        fixtures = (
+            ("equal", 0.5, 0.5, 0.1, 0.4, "second"),
+            ("primary-wins", 0.51, 0.5, 0.1, 0.4, "first"),
+            ("missing", 0.5, 0.5, None, 0.4, "first"),
+        )
+        for name, first_score, second_score, first_strict, second_strict, selected in fixtures:
+            with self.subTest(name=name):
+                search = self.make_search(root_reward=0.5, root_whole_case_reward=0.25, filename=f"{name}.sqlite",
+                                          exploration_interval=100)
+                children = {
+                    "first": self.finish_preset(search, search.next_step(), "first", first_score,
+                                                whole_case_reward=first_strict),
+                    "second": self.finish_preset(search, search.next_step(), "second", second_score,
+                                                 whole_case_reward=second_strict),
+                }
+                search = VersionTreeSearch(self.store, search.path)
+                self.assertEqual(search.stats(self.root_id).whole_case_reward, 0.25)
+                self.assertEqual(search.stats(children["first"]).whole_case_reward, first_strict)
+                self.assertEqual(search.history()[-1].whole_case_reward, second_strict)
+                self.assertEqual(search.stats(self.root_id).mean_reward, (first_score + second_score) / 2)
+                self.assertEqual(search.next_step().parent_version_id, children[selected])
+
+    def test_reopen_pre_whole_case_search_preserves_legacy_order(self):
+        search = self.make_search(exploration_interval=100)
+        first = self.finish_preset(search, search.next_step(), "first", 0.5)
+        self.finish_preset(search, search.next_step(), "second", 0.5)
+        with sqlite3.connect(search.path) as conn:
+            conn.execute("ALTER TABLE search_config DROP COLUMN root_whole_case_reward")
+            conn.execute("ALTER TABLE search_steps DROP COLUMN whole_case_reward")
+
+        search = VersionTreeSearch(self.store, search.path)
+        self.assertIsNone(search.stats(self.root_id).whole_case_reward)
+        self.assertEqual(search.next_step().parent_version_id, first)
 
     def test_malformed_strategy_patch_cannot_create_a_child(self):
         parent = self.store.load(self.root_id)

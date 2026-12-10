@@ -9,6 +9,7 @@ from pathlib import Path
 from threading import Event
 from unittest.mock import Mock
 
+from rsi_framework._docker_worker import _write_json
 from rsi_framework.attempt_log import AttemptLog
 from rsi_framework.core import TaskRequest
 from rsi_framework.docker_runtime import DockerStrategyRuntime
@@ -37,6 +38,25 @@ class _Model:
 
 
 class ModelBridgeFrameTests(unittest.TestCase):
+    def test_worker_writes_entire_frame_after_short_write(self):
+        class ShortWriter(BytesIO):
+            def write(self, data):
+                return super().write(data[:65536])
+
+        frame = {"type": "history_query", "method": "model_chat", "params": {"content": "题" * 24_000}}
+        stream = ShortWriter()
+        _write_json(stream, frame)
+        self.assertEqual(stream.getvalue(), json.dumps(frame, ensure_ascii=False).encode() + b"\n")
+
+    def test_worker_fails_when_protocol_write_makes_no_progress(self):
+        for count in (0, None):
+            with self.subTest(count=count):
+                stream = Mock()
+                stream.write.return_value = count
+                with self.assertRaisesRegex(OSError, "made no progress"):
+                    _write_json(stream, {"type": "result", "value": None})
+                stream.flush.assert_not_called()
+
     def test_large_frame_allowance_is_reserved_for_long_model_requests(self):
         runtime = DockerStrategyRuntime(Mock())
         payload = "x" * (1024 * 1024)
@@ -73,11 +93,12 @@ def solve(value):
             log = AttemptLog(directory / "attempts.sqlite3")
             model = _Model(log)
             runtime = DockerStrategyRuntime(store, image=_IMAGE, model=model, max_model_calls=1)
-            run = runtime.run_task(root.version, TaskRequest("fixture", "Echo a model reply", "prompt"), log)
+            prompt = "prompt " * 10_000
+            run = runtime.run_task(root.version, TaskRequest("fixture", "Echo a model reply", prompt), log)
             self.assertEqual(run.observation.output, "fixture reply", run.observation.error)
             (exchange,) = log.task_history_exchanges(run.run_id)
             self.assertEqual(exchange.request["method"], "model_chat")
-            self.assertEqual(exchange.request["params"]["messages"][0]["content"], "prompt")
+            self.assertEqual(exchange.request["params"]["messages"][0]["content"], prompt)
             self.assertEqual(model.pending.request, exchange.request)
             self.assertEqual(model.pending.response["type"], "model_pending")
             self.assertEqual(exchange.response["started_at"], model.pending.response["started_at"])

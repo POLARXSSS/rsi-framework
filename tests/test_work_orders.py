@@ -1,17 +1,22 @@
 import json
+from dataclasses import asdict
+from difflib import unified_diff
 from pathlib import Path
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 from rsi_framework.attempt_log import AttemptLog, AttemptStatus
-from rsi_framework.core import ExpectedEffect, Proposal, TaskRequest
+from rsi_framework.core import ExpectedEffect, ImprovementDecision, PatchProposal, Proposal, TaskRequest
 from rsi_framework.docker_runtime import DockerExecutionError, DockerStrategyRuntime, _WorkerImage
-from rsi_framework.effect_evidence import EffectAssessment, EffectVerdict, TaskAssessment
+from rsi_framework.effect_evidence import EffectAssessment, EffectVerdict, TaskAssessment, TaskFailureKind, TaskObservation
 from rsi_framework.git_store import GitVersionStore, StrategySource
+from rsi_framework.history_service import HistoryService
 from rsi_framework.recovery import RecoveryStore
+from rsi_framework.work_orders import _development_result, improvement_work_order
 
 
 class LocalWorkerRuntime(DockerStrategyRuntime):
@@ -190,6 +195,156 @@ class WorkOrderTests(unittest.TestCase):
                                        LocalWorkerRuntime._inspect_worker_image))
         self.enterContext(patch.object(DockerStrategyRuntime, "_execute_request", LocalWorkerRuntime._execute_request))
         self.runtime = DockerStrategyRuntime(self.store)
+
+    def test_panel_work_order_keeps_large_focus_evidence_in_allowlisted_pages(self):
+        cases = [TaskRequest(f"case-{index}", "Solve the task.", {}) for index in range(10)]
+        raw = "large-evidence-sentinel" * 10_000
+
+        def record(task, scope, passed):
+            run_id = self.log.begin_task_run(
+                task, experiment_id=scope, version_id=self.root.version.version_id, commit=self.root.commit,
+                image_id="sha256:" + "a" * 64, profile="test", timeout_seconds=None, max_output_bytes=262144,
+                request_json="{}", assessor_id="test", candidate_attempt_id=None, baseline_run_id=None,
+            )
+            evidence = {"status": "fail" if passed < 4 else "pass", "exit_code": int(passed < 4),
+                        "test_counts": {"passed": passed}, "failed_tests": [{"status": "failed", "id": "test_one"}]}
+            if task == cases[0]:
+                self.log.record_task_trajectory_event(run_id, "submission", {"reason": "model_call_budget"})
+                observation = TaskObservation(self.root.version.version_id, 1, output=raw, trace=(
+                    {"source": "strategy", "name": "polyglot_reply_parse", "phase": "end", "data": {"text": raw}},
+                ))
+                evidence.update(stdout=raw, stderr=raw, failure_details=[{
+                    "test_id": "test_one", "exception_type": "AttributeError",
+                    "missing_attribute": "answer", "unbounded": raw,
+                }])
+            else:
+                observation = TaskObservation(self.root.version.version_id, 1, output=0)
+            self.log.record_task_observation(run_id, observation)
+            verdict = EffectVerdict.MET if passed == 4 else EffectVerdict.NOT_MET
+            self.log.record_task_assessment(run_id, assessment=TaskAssessment(verdict, "A diagnostic.", evidence=evidence))
+            return self.log.task_run_with_assessment(run_id)
+
+        panel = [record(task, f"panel-dev-current-{index}", 3) for index, task in enumerate(cases)]
+        baseline = [record(task, f"panel-dev-baseline-{index}", 4) for index, task in enumerate(cases)]
+        focus = panel[0]
+        options = {"environment_available": False, "timeout_seconds": None, "max_output_bytes": 262144}
+        order = improvement_work_order(
+            self.log, focus, [], **options, panel_runs=panel, baseline_panel_runs=baseline,
+            panel_test_totals={task.task_id: 4 for task in cases}, proposal_experiment_id="panel-proposals",
+        )
+        feedback = order.feedback
+        self.assertLess(len(json.dumps(asdict(order)).encode()), 12_000)
+        self.assertNotIn("large-evidence-sentinel", json.dumps(feedback))
+        self.assertEqual(feedback["run_id"], focus.run_id)
+        self.assertEqual(feedback["assessment"]["verdict"], "not_met")
+        self.assertEqual(feedback["assessment"]["evidence"]["test_counts"], {"passed": 3})
+        self.assertEqual(feedback["assessment"]["evidence"]["failure_details"][0]["missing_attribute"], "answer")
+        self.assertEqual(feedback["trajectory"]["recent"][-1]["reason"], "model_call_budget")
+        self.assertEqual([
+            (row["tests_passed"], row["tests_total"], row["baseline"]["tests_passed"], row["passed_delta"])
+            for row in feedback["development_panel"]
+        ], [(3, 4, 4, -1)] * 10)
+        self.assertNotIn("diagnostic", feedback["development_panel"][0]["baseline"])
+        original = improvement_work_order(self.log, focus, [], **options)
+        self.assertEqual(original.feedback["observation"]["output"], raw)
+        self.assertEqual(original.feedback["assessment"]["evidence"]["stdout"], raw)
+        self.assertEqual(original.feedback["reply_diagnostics"][0]["text"], raw)
+        attempt = self.log.begin(self.root.version.version_id, experiment_id="panel-proposals")
+        history = HistoryService(self.log, attempt, task_id=focus.task.task_id, panel_run_ids=(focus.run_id,))
+        for field in ("observation", "assessment"):
+            page = history._read("read_task_run", {"run_id": focus.run_id, "field": field, "limit": 1024})
+            self.assertIn("large-evidence-sentinel", page["text"])
+            self.assertIsNotNone(page["next_offset"])
+
+    def test_panel_counts_only_confirmed_worker_deadline_as_zero(self):
+        verdict = TaskAssessment(EffectVerdict.NOT_MET, "Worker deadline exceeded.", evidence={
+            "failure_kind": TaskFailureKind.WORKER_DEADLINE_EXCEEDED.value,
+        })
+        for kind, passed in ((TaskFailureKind.WORKER_DEADLINE_EXCEEDED, 0), (TaskFailureKind.EXECUTION_ERROR, None)):
+            with self.subTest(kind=kind):
+                observation = TaskObservation("fixture", duration_ms=1, error="Worker stopped.", failure_kind=kind)
+                run = SimpleNamespace(run_id="fixture", observation=observation, assessment=verdict, assessor_error=None)
+                self.assertEqual(_development_result(run, 4)["tests_passed"], passed)
+
+    def test_panel_proposal_freezes_evidence_and_waits_only_before_archive(self):
+        broken = StrategySource("task", TASK_SOURCE.replace('if item["paid"]', "if True"))
+        parent = self.store.create_child(
+            Proposal(self.root.version.version_id, "Remove the filter.", task_strategy=broken.reference),
+            task_source=broken,
+        )
+        cases = [
+            TaskRequest(case, "Sum paid orders", {"orders": [{"paid": True, "price": 10}, {"paid": False, "price": 20}]})
+            for case in ("dev-a", "dev-b")
+        ]
+
+        def assess(task, observation):
+            passed = observation.output["total"] == 10
+            capture = {"stdout_truncated": True, "test_summary_complete": True} if task.task_id == "dev-b" else {}
+            return TaskAssessment(
+                EffectVerdict.MET if passed else EffectVerdict.NOT_MET, "Compare totals.",
+                evidence={"status": "pass" if passed else "fail",
+                          "test_counts": {"passed": 4} if passed else {"passed": 3, "failed": 1}, **capture},
+            )
+
+        def measure(version, scope):
+            return [
+                self.runtime.run_task(version, case, self.log, assess=assess, assessor_id="local-panel",
+                                      experiment_id=f"{scope}-{index}").run_id
+                for index, case in enumerate(cases)
+            ]
+
+        baseline = measure(self.root.version, "panel-dev-baseline")
+        panel = measure(parent.version, "panel-dev-parent")
+        hidden = measure(parent.version, "online-selection")
+        scope = "formal-panel-proposals"
+        known, interleaved = [self.log.begin(parent.version.version_id, experiment_id=scope) for _ in range(2)]
+        for attempt_id in (known, interleaved):
+            self.log.finish(attempt_id, AttemptStatus.NO_PROPOSAL, duration_ms=0)
+        options = {
+            "plan_id": "a" * 32, "panel_run_ids": tuple(panel), "baseline_panel_run_ids": tuple(baseline),
+            "panel_test_totals": {"dev-a": 4, "dev-b": 4}, "proposal_experiment_id": scope,
+            "prior_attempt_ids": (known,),
+        }
+
+        def propose(context, *, _history, _capture):
+            order = context.work_order
+            self.assertEqual(order.experiment_id, scope)
+            evidence = order.feedback["development_panel"]
+            self.assertEqual([row["run_id"] for row in evidence], panel)
+            self.assertEqual([(row["tests_passed"], row["tests_total"], row["passed_delta"]) for row in evidence],
+                             [(3, 4, -1), (3, 4, -1)])
+            self.assertEqual([item["attempt_id"] for item in order.previous_improvements], [known])
+            available = _history._read("list_attempts", {"parent_version_id": parent.version.version_id})
+            self.assertEqual([item["attempt_id"] for item in available], [known])
+            self.assertIsNone(_history._read("get_attempt", {"attempt_id": interleaved}))
+            for run_id in (*panel, *baseline):
+                self.assertEqual(_history._read("get_task_run", {"run_id": run_id})["run_id"], run_id)
+            for run_id in hidden:
+                self.assertIsNone(_history._read("get_task_run", {"run_id": run_id}))
+            diff = "".join(unified_diff(broken.source.splitlines(keepends=True), TASK_SOURCE.splitlines(keepends=True),
+                                        fromfile="a/task.py", tofile="b/task.py"))
+            return PatchProposal(
+                parent.version.version_id, "Restore the filter.", diff,
+                (ExpectedEffect("total", "task", "paid total", "The total is 10."),),
+                ImprovementDecision("Restore the filter", {area: "Compared cases." for area in order.editable_areas},
+                                    ("task_strategy",), (baseline[0],)),
+            )
+
+        def interrupt_archive():
+            self.assertIsNone(self.log.get(options["plan_id"]).candidate_version_id)
+            raise InterruptedError("Waiting for the preceding step.")
+
+        with patch.object(self.runtime, "propose", side_effect=propose) as mocked:
+            with self.assertRaisesRegex(InterruptedError, "preceding step"):
+                self.runtime.improve_task(self.log, panel[0], **options, before_archive=interrupt_archive)
+            self.assertNotIn("before_archive", RecoveryStore(self.log).get(options["plan_id"]).config)
+            changed = {**options, "prior_attempt_ids": (known, interleaved)}
+            with self.assertRaisesRegex(ValueError, "different operation"):
+                self.runtime.improve_task(self.log, panel[0], **changed)
+            child = self.runtime.improve_task(self.log, panel[0], **options, before_archive=lambda: None)
+            self.assertEqual(child.status, AttemptStatus.ARCHIVED, child.error_message)
+            self.assertEqual(child.task_run_id, panel[0])
+            mocked.assert_called_once()
 
     def test_task_feedback_drives_the_choice_and_checks_a_regression(self):
         first = TaskRequest("orders", "Sum paid orders", {"orders": [

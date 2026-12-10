@@ -189,7 +189,7 @@ class ModelContextBudgetError(HistoryQueryError):
 
 
 class ImproverStalledNoNewEvidence(RuntimeError):
-    """End an improvement attempt whose repeated reads yield no new evidence."""
+    """End an improvement attempt whose repeated actions make no progress."""
 
 
 MODEL_CONTEXT_BUDGET_ERROR = "model_context_budget_error"

@@ -10,7 +10,7 @@ import os
 import re
 import sqlite3
 import subprocess
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import asdict, dataclass
@@ -20,7 +20,7 @@ from time import perf_counter_ns
 from typing import BinaryIO
 from uuid import uuid4
 
-from .attempt_log import AttemptLog, AttemptRecord, AttemptStatus, TaskRunRecord
+from .attempt_log import AttemptLog, AttemptRecord, AttemptStatus, TaskRunRecord, _validate_experiment_id
 from .core import (
     AgentVersion,
     CaseFeedback,
@@ -50,7 +50,7 @@ from .recovery_effects import EffectRecoveryMixin
 from .recovery_tasks import TaskRecoveryMixin, _existing_plan
 from .replay import FrozenHistory, HistoryChannel, ReplayComparison, ReplayDivergence, ordered_json
 from .tool_evidence import ToolReplayDifference, compare_tool_events, validate_tool_event
-from .work_orders import improvement_work_order
+from .work_orders import _panel_case_id, improvement_work_order
 from .vllm_client import VLLMClient
 
 _REQUEST_LIMIT = 1024 * 1024
@@ -253,12 +253,13 @@ class DockerStrategyRuntime(TaskRecoveryMixin, EffectRecoveryMixin):
         assess: _TaskAssessor | _Assessor | None = None,
         assessor_id: str | None = None,
         assess_effects: _Assessor | None = None,
+        before_archive: Callable[[], None] | None = None,
     ) -> AttemptRecord | TaskRunRecord | tuple[TaskRunRecord, ...] | tuple[RecordedEffect, ...]:
         """Manually continue a saved plan, keeping every completed stage."""
         journal = RecoveryStore(log)
         with journal.claim(plan_id) as plan:
             if plan.kind == "improvement":
-                return self._resume_improvement(log, journal, plan)
+                return self._resume_improvement(log, journal, plan, before_archive=before_archive)
             if plan.kind in ("effect_task", "effect_strategy"):
                 return self._resume_effect_plan(log, journal, plan, assess, assessor_id=assessor_id)
             if plan.kind in ("task", "verify_task"):
@@ -318,31 +319,60 @@ class DockerStrategyRuntime(TaskRecoveryMixin, EffectRecoveryMixin):
     def run_task(
         self, version: AgentVersion, task: TaskRequest, log: AttemptLog, *,
         assess: _TaskAssessor | None = None, assessor_id: str | None = None,
-        experiment_id: str | None = None, plan_id: str | None = None,
+        experiment_id: str | None = None, plan_id: str | None = None, isolate_history: bool = False,
     ) -> TaskRunRecord:
         """Execute a task work order or recover the same execution under a supplied plan ID."""
         return self._start_task_plan(
             log, version, task, assess=assess, assessor_id=assessor_id, experiment_id=experiment_id,
-            plan_id=plan_id,
+            plan_id=plan_id, isolate_history=isolate_history,
         )
 
-    def improve_task(self, log: AttemptLog, run_id: str, *, plan_id: str | None = None) -> AttemptRecord:
-        """Use a task run to propose an improvement, reusing the plan if its ID already exists."""
+    def improve_task(
+        self, log: AttemptLog, run_id: str, *, plan_id: str | None = None,
+        panel_run_ids: tuple[str, ...] = (), baseline_panel_run_ids: tuple[str, ...] = (),
+        proposal_experiment_id: str | None = None, prior_attempt_ids: tuple[str, ...] = (),
+        panel_test_totals: Mapping[str, int] | None = None,
+        before_archive: Callable[[], None] | None = None,
+    ) -> AttemptRecord:
+        """Propose from a task or fixed panel, with prior attempts in settled order.
+
+        The optional archive callback runs after a patch is recorded and before
+        Git admission, including when the same proposal plan is recovered.
+        """
         run = log.task_run_with_assessment(run_id)
         if run.observation is None:
             raise ValueError("Improvement requires a completed task run.")
         parent = self._store.load(run.version_id)
         if run.commit != parent.commit:
             raise GitVersionError("The task run commit does not match the archived parent.")
+        experiment_id = run.experiment_id
+        panel = {}
+        if panel_run_ids or baseline_panel_run_ids or prior_attempt_ids or proposal_experiment_id is not None:
+            _validate_experiment_id(proposal_experiment_id)
+            if (run_id not in panel_run_ids or not (run.experiment_id or "").startswith("panel-dev-")
+                    or proposal_experiment_id is None
+                    or proposal_experiment_id.startswith("panel-dev-") or not isinstance(panel_test_totals, Mapping)):
+                raise ValueError("A panel proposal requires its focus run, official test totals and a separate proposal scope.")
+            for ids in (panel_run_ids, baseline_panel_run_ids, prior_attempt_ids):
+                if any(not isinstance(item, str) for item in ids) or len(set(ids)) != len(ids):
+                    raise ValueError("Panel and previous proposal IDs must be distinct strings within each list.")
+            experiment_id = proposal_experiment_id
+            panel["proposal_panel"] = {
+                "run_ids": list(panel_run_ids), "baseline_run_ids": list(baseline_panel_run_ids),
+                "prior_attempt_ids": list(prior_attempt_ids), "test_totals": dict(panel_test_totals),
+                "focus_experiment_id": run.experiment_id,
+            }
+        elif panel_test_totals is not None:
+            raise ValueError("Official test totals require a development panel.")
         if plan_id is not None:
             journal = RecoveryStore(log)
             plan = _existing_plan(journal, plan_id, "improvement", {
                 "parent_id": parent.version.version_id, "parent_commit": parent.commit,
-                "experiment_id": run.experiment_id, "task_run_id": run_id,
+                "experiment_id": experiment_id, "task_run_id": run_id, **panel,
             })
             if plan is not None:
                 with journal.claim(plan_id) as claimed:
-                    return self._resume_improvement(log, journal, claimed)
+                    return self._resume_improvement(log, journal, claimed, before_archive=before_archive)
             try:
                 log.get(plan_id)
             except KeyError:
@@ -350,8 +380,8 @@ class DockerStrategyRuntime(TaskRecoveryMixin, EffectRecoveryMixin):
             else:
                 raise ValueError("This recovery plan ID is already used by an improvement attempt.")
         return self.attempt_improvement(
-            ImprovementContext(parent.version), log, experiment_id=run.experiment_id, _task_run=run,
-            _plan_id=plan_id,
+            ImprovementContext(parent.version), log, experiment_id=experiment_id, _task_run=run,
+            _plan_id=plan_id, _proposal_panel=panel.get("proposal_panel"), _before_archive=before_archive,
         )
 
     def verify_task_candidate(
@@ -377,6 +407,8 @@ class DockerStrategyRuntime(TaskRecoveryMixin, EffectRecoveryMixin):
         experiment_id: str | None = None,
         _task_run: TaskRunRecord | None = None,
         _plan_id: str | None = None,
+        _proposal_panel: dict | None = None,
+        _before_archive: Callable[[], None] | None = None,
     ) -> AttemptRecord:
         """Run and record one attempt against the caller's chosen parent."""
         task_run_id = _task_run.run_id if _task_run is not None else None
@@ -398,11 +430,15 @@ class DockerStrategyRuntime(TaskRecoveryMixin, EffectRecoveryMixin):
             "work_order": asdict(context.work_order) if context.work_order is not None else None,
             "task_source": asdict(task_source) if task_source is not None else None,
             "improvement_source": asdict(improvement_source) if improvement_source is not None else None,
+            **({"proposal_panel": _proposal_panel} if _proposal_panel is not None else {}),
         }, plan_id=_plan_id)
         with journal.claim(plan.plan_id) as claimed:
-            return self._resume_improvement(log, journal, claimed)
+            return self._resume_improvement(log, journal, claimed, before_archive=_before_archive)
 
-    def _resume_improvement(self, log: AttemptLog, journal: RecoveryStore, plan: RecoveryPlan) -> AttemptRecord:
+    def _resume_improvement(
+        self, log: AttemptLog, journal: RecoveryStore, plan: RecoveryPlan, *,
+        before_archive: Callable[[], None] | None = None,
+    ) -> AttemptRecord:
         config = plan.config
         attempt_id = plan.plan_id
         started = perf_counter_ns()
@@ -414,8 +450,10 @@ class DockerStrategyRuntime(TaskRecoveryMixin, EffectRecoveryMixin):
         try:
             record = log.get(attempt_id)
         except KeyError:
+            panel = config.get("proposal_panel")
+            task_scope = {"task_experiment_id": panel["focus_experiment_id"]} if panel is not None else {}
             log.begin(config["parent_id"], experiment_id=config["experiment_id"],
-                      task_run_id=config["task_run_id"], attempt_id=attempt_id)
+                      task_run_id=config["task_run_id"], attempt_id=attempt_id, **task_scope)
             record = log.get(attempt_id)
         if (record.parent_version_id, record.experiment_id, record.task_run_id) != (
             config["parent_id"], config["experiment_id"], config["task_run_id"],
@@ -428,6 +466,9 @@ class DockerStrategyRuntime(TaskRecoveryMixin, EffectRecoveryMixin):
         if parent.commit != config["parent_commit"]:
             raise GitVersionError("The recovery plan's parent commit no longer matches.")
         if record.candidate_version_id is not None:
+            if before_archive is not None:
+                before_archive()
+                before_archive = None
             record = self.reconcile_archive(log, attempt_id)
             if record.status == AttemptStatus.ARCHIVED:
                 return self._finish_improvement_plan(journal, record)
@@ -437,6 +478,9 @@ class DockerStrategyRuntime(TaskRecoveryMixin, EffectRecoveryMixin):
         if record.proposal is None:
             snapshot = journal.history(attempt_id)
             task_run = snapshot.task_run_with_assessment(config["task_run_id"]) if config["task_run_id"] else None
+            panel = config.get("proposal_panel")
+            panel_run_ids = None
+            prior_attempt_ids = None
             previous = None
             if stage is not None and stage.status == "running":
                 try:
@@ -454,6 +498,11 @@ class DockerStrategyRuntime(TaskRecoveryMixin, EffectRecoveryMixin):
                 self._check_plan_conditions(config)
                 self._require_recovery_image(config["image_id"])
             try:
+                order_options = {}
+                if panel is not None:
+                    order_options = self._development_panel(snapshot, parent, task_run, config["experiment_id"], panel)
+                    panel_run_ids = tuple((*panel["run_ids"], *panel["baseline_run_ids"]))
+                    prior_attempt_ids = tuple(panel["prior_attempt_ids"])
                 if previous is not None:
                     if previous.status == "failed":
                         error = {
@@ -470,6 +519,7 @@ class DockerStrategyRuntime(TaskRecoveryMixin, EffectRecoveryMixin):
                             snapshot, task_run, parent.tools.catalog("improvement"),
                             environment_available=bool(parent.environment),
                             timeout_seconds=self._timeout, max_output_bytes=self._output_limit,
+                            **order_options,
                         )
                     elif config["work_order"] is not None:
                         saved_order = dict(config["work_order"])
@@ -479,12 +529,13 @@ class DockerStrategyRuntime(TaskRecoveryMixin, EffectRecoveryMixin):
                         ImprovementContext(parent.version, tuple(CaseFeedback(**case) for case in config["feedback"]),
                                            work_order=order),
                         _history=HistoryService(log, attempt_id, read_log=snapshot, worker_call_id=stage.stage_id,
-                                                task_id=task_run.task.task_id if task_run else None),
+                                                task_id=task_run.task.task_id if task_run else None,
+                                                panel_run_ids=panel_run_ids, prior_attempt_ids=prior_attempt_ids),
                         _capture=self._recovery_capture(log, attempt_id, "proposal", None, config["image_id"],
                                                         stage.stage_id, False),
                     )
                 if task_run is not None and proposal is not None:
-                    self._validate_task_decision(snapshot, task_run, proposal)
+                    self._validate_task_decision(snapshot, task_run, proposal, panel_run_ids=panel_run_ids)
             except (DockerExecutionError, GitVersionError, KeyError, OSError, ValueError, sqlite3.Error) as exc:
                 return self._finish_improvement_plan(journal, log.finish(
                     attempt_id, AttemptStatus.EXECUTION_FAILED, duration_ms=duration_ms(), error=exc,
@@ -500,6 +551,8 @@ class DockerStrategyRuntime(TaskRecoveryMixin, EffectRecoveryMixin):
             journal.complete(attempt_id, stage.stage_id, {"proposal": True})
 
         self._check_plan_conditions(config)
+        if before_archive is not None:
+            before_archive()
         if not journal.stages(attempt_id, "archive"):
             journal.start(attempt_id, "archive")
         task_source = StrategySource(**config["task_source"]) if config["task_source"] is not None else None
@@ -531,13 +584,59 @@ class DockerStrategyRuntime(TaskRecoveryMixin, EffectRecoveryMixin):
         journal.finish(record.attempt_id)
         return record
 
+    def _development_panel(
+        self, snapshot: AttemptLog, parent: ArchivedVersion, focus: TaskRunRecord,
+        experiment_id: str, panel: dict,
+    ) -> dict:
+        def load_runs(version: ArchivedVersion, run_ids: list[str]) -> tuple[TaskRunRecord, ...]:
+            runs = tuple(snapshot.task_run_with_assessment(run_id) for run_id in run_ids)
+            if any(
+                item.version_id != version.version.version_id or item.commit != version.commit
+                or item.finished_at is None or item.observation is None
+                or item.assessor_id != focus.assessor_id or item.image_id != focus.image_id
+                or not (item.experiment_id or "").startswith("panel-dev-")
+                for item in runs
+            ):
+                raise ValueError("The development panel includes an incomplete run or a different version or scope.")
+            return runs
+
+        runs = load_runs(parent, panel["run_ids"])
+        case_ids = {_panel_case_id(item) for item in runs}
+        totals = panel["test_totals"]
+        if (focus.run_id not in panel["run_ids"] or len(case_ids) != len(runs) or set(totals) != case_ids
+                or any(type(count) is not int or count < 1 for count in totals.values())):
+            raise ValueError("Supply one official test total and one completed run per development case.")
+        baseline_runs = ()
+        if panel["baseline_run_ids"]:
+            if parent.version.parent_id is None:
+                raise ValueError("The root development panel has no parent baseline.")
+            baseline_runs = load_runs(self._store.load(parent.version.parent_id), panel["baseline_run_ids"])
+            if (len(baseline_runs) != len(runs)
+                    or {item.task.case_key for item in baseline_runs} != {item.task.case_key for item in runs}):
+                raise ValueError("The previous version's development panel must cover the same cases.")
+        prior = tuple(snapshot.get(item) for item in panel["prior_attempt_ids"])
+        if any(
+            item.experiment_id != experiment_id or item.status == AttemptStatus.RUNNING or item.finished_at is None
+            for item in prior
+        ):
+            raise ValueError("Previous proposals must be settled attempts in the same proposal scope.")
+        return {
+            "panel_runs": runs, "baseline_panel_runs": baseline_runs, "panel_test_totals": totals,
+            "proposal_experiment_id": experiment_id, "prior_attempts": prior,
+        }
+
     @staticmethod
-    def _validate_task_decision(log: AttemptLog, run: TaskRunRecord, proposal: StrategyProposal) -> None:
+    def _validate_task_decision(
+        log: AttemptLog, run: TaskRunRecord, proposal: StrategyProposal, *,
+        panel_run_ids: tuple[str, ...] | None = None,
+    ) -> None:
         if proposal.decision is None or not proposal.expected_effects:
             raise ValueError("A task-driven proposal requires a self-selected decision and expected effects.")
         for run_id in proposal.decision.regression_run_ids:
             baseline = log.task_run_with_assessment(run_id)
-            if (baseline.experiment_id != run.experiment_id or baseline.task.contract_key != run.task.contract_key
+            allowed_run = (baseline.experiment_id == run.experiment_id if panel_run_ids is None
+                           else run_id in panel_run_ids)
+            if (not allowed_run or baseline.task.contract_key != run.task.contract_key
                     or baseline.assessment is None or baseline.assessment.verdict != EffectVerdict.MET
                     or baseline.observation is None or baseline.observation.error is not None):
                 raise ValueError("Regression references must be verified runs of the same task contract and experiment.")

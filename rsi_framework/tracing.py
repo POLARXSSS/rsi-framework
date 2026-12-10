@@ -3,11 +3,10 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from time import perf_counter_ns
-from typing import BinaryIO
 
 from .core import JsonValue
 
@@ -19,8 +18,8 @@ _MAX_NAME_LENGTH = 128
 class _TraceWriter:
     """Keep each step within the worker's trace limits."""
 
-    def __init__(self, writer: BinaryIO) -> None:
-        self.writer = writer
+    def __init__(self, write_frame: Callable[[bytes], None]) -> None:
+        self.write_frame = write_frame
         self.steps = 0
 
     def start(self, name: str, details: JsonValue) -> int | None:
@@ -57,8 +56,7 @@ class _TraceWriter:
             frame["data"] = {"data_omitted": "frame_limit"}
             line = _encode(frame)
         try:
-            self.writer.write(line)
-            self.writer.flush()
+            self.write_frame(line)
         except OSError:
             # The caller's step or exception does not depend on trace delivery.
             pass
@@ -68,8 +66,8 @@ _trace_writer: ContextVar[_TraceWriter | None] = ContextVar("rsi_trace_writer", 
 
 
 @contextmanager
-def _capture_steps(writer: BinaryIO | None) -> Iterator[None]:
-    token = _trace_writer.set(_TraceWriter(writer) if writer is not None else None)
+def _capture_steps(write_frame: Callable[[bytes], None] | None) -> Iterator[None]:
+    token = _trace_writer.set(_TraceWriter(write_frame) if write_frame is not None else None)
     try:
         yield
     finally:
