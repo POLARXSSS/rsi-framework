@@ -46,6 +46,8 @@ class HistoryService:
         environment: Mapping[str, bytes] | None = None,
         task_run_id: str | None = None,
         task_id: str | None = None,
+        panel_run_ids: tuple[str, ...] | None = None,
+        prior_attempt_ids: tuple[str, ...] | None = None,
     ) -> None:
         self._log = log
         self._read_log = log if read_log is None else read_log
@@ -61,6 +63,8 @@ class HistoryService:
         else:
             raise ValueError("History requires an attempt or task run.")
         self._worker_call_id = worker_call_id
+        self._panel_run_ids = frozenset(panel_run_ids) if panel_run_ids is not None else None
+        self._prior_attempt_ids = prior_attempt_ids
         self._environment = environment
         self._sequence = 0
         self._history_queries = 0
@@ -251,11 +255,17 @@ class HistoryService:
     def _visible_task_run(self, run_id: JsonValue) -> TaskRunRecord | None:
         if not isinstance(run_id, str) or not _ATTEMPT_ID.fullmatch(run_id):
             raise ValueError("Task history requires a valid run ID.")
+        if self._panel_run_ids is not None and run_id not in self._panel_run_ids:
+            return None
         try:
             run = self._read_log.task_run(run_id, _timeout=_QUERY_DB_TIMEOUT)
         except KeyError:
             return None
-        if run.experiment_id != self._experiment_id or run.task.task_id != self._task_id or run.observation is None:
+        if self._panel_run_ids is not None:
+            visible = run.finished_at is not None
+        else:
+            visible = run.experiment_id == self._experiment_id and run.task.task_id == self._task_id
+        if not visible or run.observation is None:
             return None
         return run
 
@@ -296,10 +306,21 @@ class HistoryService:
             raise ValueError("Unknown attempt status.") from None
         if status == AttemptStatus.RUNNING:
             raise ValueError("History exposes only finished attempts.")
+        limit = _list_limit(params.get("limit", 5))
+        if self._prior_attempt_ids is not None:
+            records = []
+            for attempt_id in reversed(self._prior_attempt_ids):
+                item = self._get_finished(attempt_id)
+                if (item is not None and (parent is None or item.parent_version_id == parent)
+                        and (status is None or item.status == status)):
+                    records.append(_summary(item))
+                    if len(records) == limit:
+                        break
+            return records
         records = self._read_log.list_attempts(
             parent_version_id=parent,
             status=status,
-            limit=_list_limit(params.get("limit", 5)),
+            limit=limit,
             finished_only=True,
             experiment_id=self._experiment_id,
             match_experiment=True,
@@ -308,6 +329,8 @@ class HistoryService:
         return [_summary(record) for record in records]
 
     def _list_experiences(self, params: dict[str, JsonValue]) -> list[dict[str, JsonValue]]:
+        if self._prior_attempt_ids is not None:
+            return []
         if params.keys() - {"parent_version_id", "scope", "kind", "limit", "offset"}:
             raise ValueError("Unknown list_experiences parameter.")
         scope = params.get("scope")
@@ -395,6 +418,8 @@ class HistoryService:
         return _text_page(text, offset, limit, _TEXT_PAGE_BYTES)
 
     def _lookup_experience(self, params: dict[str, JsonValue]) -> RecordedEffect | None:
+        if self._prior_attempt_ids is not None:
+            return None
         execution_id, effect_id = params.get("execution_id"), params.get("effect_id")
         if not isinstance(execution_id, str) or not execution_id.strip():
             raise ValueError("An experience requires an execution ID.")
@@ -413,6 +438,8 @@ class HistoryService:
         record = self._get_finished(params["attempt_id"])
         if record is None:
             return None
+        if self._prior_attempt_ids is not None:
+            return _summary(record)
         detail = asdict(record)
         if record.experiment_id is None:
             detail.pop("experiment_id")
@@ -429,6 +456,8 @@ class HistoryService:
         field = params.get("field", "patch")
         if field not in ("patch", "rationale", "error_message"):
             raise ValueError("History text field must be patch, rationale, or error_message.")
+        if self._prior_attempt_ids is not None and field == "patch":
+            return None
         offset, limit = _page_bounds(params)
         record = self._get_finished(params.get("attempt_id"))
         if record is None:
@@ -441,6 +470,8 @@ class HistoryService:
         return _text_page(text, offset, limit, _TEXT_PAGE_BYTES)
 
     def _read_attempt_evidence(self, params: dict[str, JsonValue]) -> dict[str, JsonValue] | None:
+        if self._prior_attempt_ids is not None:
+            return None
         field = params.get("field")
         if params.keys() - {"attempt_id", "field", "offset", "limit"} or field not in ("model", "tools"):
             raise ValueError("Attempt evidence pages support model or tools.")
@@ -464,6 +495,8 @@ class HistoryService:
     def _get_finished(self, attempt_id: JsonValue) -> AttemptRecord | None:
         if not isinstance(attempt_id, str) or not _ATTEMPT_ID.fullmatch(attempt_id):
             raise ValueError("History detail requires one valid attempt ID.")
+        if self._prior_attempt_ids is not None and attempt_id not in self._prior_attempt_ids:
+            return None
         try:
             record = self._read_log.get(attempt_id, _timeout=_QUERY_DB_TIMEOUT)
         except KeyError:

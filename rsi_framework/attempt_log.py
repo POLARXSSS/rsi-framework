@@ -319,15 +319,20 @@ class AttemptLog:
 
     def begin(
         self, parent_version_id: str, *, experiment_id: str | None = None, task_run_id: str | None = None,
-        attempt_id: str | None = None,
+        attempt_id: str | None = None, task_experiment_id: str | None = None,
     ) -> str:
         _validate_experiment_id(experiment_id)
+        if task_experiment_id is not None:
+            _validate_experiment_id(task_experiment_id)
+            if task_run_id is None:
+                raise ValueError("A task experiment requires a task run.")
+        task_scope = experiment_id if task_experiment_id is None else task_experiment_id
         attempt_id = uuid4().hex if attempt_id is None else attempt_id
         with self._connection() as conn:
             if task_run_id is not None:
                 row = conn.execute(
                     "SELECT 1 FROM task_runs WHERE run_id = ? AND version_id = ? AND experiment_id IS ?"
-                    " AND finished_at IS NOT NULL", (task_run_id, parent_version_id, experiment_id),
+                    " AND finished_at IS NOT NULL", (task_run_id, parent_version_id, task_scope),
                 ).fetchone()
                 if row is None:
                     raise ValueError("The task run must be completed on this parent in this experiment.")

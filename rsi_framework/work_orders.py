@@ -1,10 +1,11 @@
 """Build a worker's starting context from one frozen view of the ledger."""
 
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict
 
 from .attempt_log import AttemptLog, AttemptRecord, TaskRunRecord
 from .core import ImprovementWorkOrder, JsonValue, TaskRequest, TaskWorkOrder
-from .effect_evidence import EffectVerdict
+from .effect_evidence import EffectVerdict, TaskFailureKind
 from .history_service import HISTORY_QUERY_LIMIT, proposal_diagnostics
 from .replay import ordered_json
 
@@ -89,59 +90,181 @@ def task_work_order(
 def improvement_work_order(
     log: AttemptLog, run: TaskRunRecord, tools: list[dict[str, JsonValue]], *, environment_available: bool,
     timeout_seconds: float | None, max_output_bytes: int,
+    panel_runs: Sequence[TaskRunRecord] = (), baseline_panel_runs: Sequence[TaskRunRecord] = (),
+    panel_test_totals: Mapping[str, int] | None = None, proposal_experiment_id: str | None = None,
+    prior_attempts: Sequence[AttemptRecord] = (),
 ) -> ImprovementWorkOrder:
     task_order = task_work_order(
         log, run.task, experiment_id=run.experiment_id, version_id=run.version_id, image_id=run.image_id,
         profile=run.profile, timeout_seconds=run.timeout_seconds, max_output_bytes=run.max_output_bytes,
         assessor_id=run.assessor_id, tools=tools,
     )
-    feedback = {
-        "run_id": run.run_id,
-        "observation": run.observation.to_dict(),
-        "assessment": asdict(run.assessment) if run.assessment is not None else None,
-        "assessor_error": run.assessor_error,
-    }
-    reply_diagnostics = [
-        event["data"] for event in run.observation.trace
-        if event.get("source") == "strategy" and event.get("name") == "polyglot_reply_parse"
-        and event.get("phase") == "end" and isinstance(event.get("data"), dict)
-    ]
-    if reply_diagnostics:
-        feedback["reply_diagnostics"] = reply_diagnostics
+    progress = task_order.progress
+    if panel_runs:
+        feedback = _panel_focus_feedback(run)
+        progress = {name: value for name, value in progress.items() if name != "last_verified_output"}
+    else:
+        feedback = {
+            "run_id": run.run_id,
+            "observation": run.observation.to_dict(),
+            "assessment": asdict(run.assessment) if run.assessment is not None else None,
+            "assessor_error": run.assessor_error,
+        }
+        reply_diagnostics = [
+            event["data"] for event in run.observation.trace
+            if event.get("source") == "strategy" and event.get("name") == "polyglot_reply_parse"
+            and event.get("phase") == "end" and isinstance(event.get("data"), dict)
+        ]
+        if reply_diagnostics:
+            feedback["reply_diagnostics"] = reply_diagnostics
     event_count, recent_events = log.task_trajectory_index(run.run_id, recent_limit=5)
     if event_count:
         feedback["trajectory"] = {"event_count": event_count, "recent": recent_events}
-    previous = log.list_task_improvements(run.task.task_id, experiment_id=run.experiment_id)
-    baselines = log.task_regression_baselines(run.task, experiment_id=run.experiment_id)
+    if panel_runs:
+        if panel_test_totals is None:
+            raise ValueError("Development feedback requires fixed test totals.")
+        baseline_by_case = {item.task.case_key: item for item in baseline_panel_runs}
+        feedback["development_panel"] = [
+            _development_case(item, baseline_by_case.get(item.task.case_key), panel_test_totals[_panel_case_id(item)])
+            for item in panel_runs
+        ]
+        previous = tuple(reversed(prior_attempts))[:5]
+        baselines = tuple(item for item in baseline_panel_runs if item.task.case_key == run.task.case_key and _passed(item))
+    else:
+        previous = log.list_task_improvements(run.task.task_id, experiment_id=run.experiment_id)
+        baselines = log.task_regression_baselines(run.task, experiment_id=run.experiment_id)
     query_tools = [
         {"name": name, "interface": "history"}
-        for name in ("list_attempts", "get_attempt", "read_attempt_text", "list_experiences",
-                     "get_experience", "read_experience_evidence")
+        for name in ("list_attempts", "get_attempt", "read_attempt_text")
     ]
-    query_tools.append({
-        "name": "read_attempt_evidence", "interface": "history",
-        "description": "Page through model replies or tool events from a finished proposal in this experiment.",
-        "parameters": {
-            "type": "object", "additionalProperties": False, "required": ["attempt_id", "field"],
-            "properties": {
-                "attempt_id": _HISTORY_ID, "field": {"type": "string", "enum": ["model", "tools"]},
-                **_HISTORY_PAGE,
+    if not panel_runs:
+        query_tools.extend({"name": name, "interface": "history"} for name in
+                           ("list_experiences", "get_experience", "read_experience_evidence"))
+        query_tools.append({
+            "name": "read_attempt_evidence", "interface": "history",
+            "description": "Page through model replies or tool events from a finished proposal in this experiment.",
+            "parameters": {
+                "type": "object", "additionalProperties": False, "required": ["attempt_id", "field"],
+                "properties": {
+                    "attempt_id": _HISTORY_ID, "field": {"type": "string", "enum": ["model", "tools"]},
+                    **_HISTORY_PAGE,
+                },
             },
-        },
-    })
+        })
     if environment_available:
         query_tools.extend({"name": name, "interface": "environment"} for name in ("list_files", "read_file"))
     return ImprovementWorkOrder(
-        run.task, feedback, task_order.progress, task_order.materials,
-        tuple(_previous_improvement(log, attempt) for attempt in previous),
+        run.task, feedback, progress, task_order.materials,
+        tuple(_previous_improvement(log, attempt, include_diagnostics=not panel_runs) for attempt in previous),
         tuple(_reference(baseline, run.task) for baseline in baselines),
         (*tools, _HISTORY_READ, _TASK_TRAJECTORY_PAGES, *query_tools),
-        experiment_id=run.experiment_id,
+        experiment_id=proposal_experiment_id if panel_runs else run.experiment_id,
         limits=_limits(timeout_seconds, max_output_bytes),
     )
 
 
-def _previous_improvement(log: AttemptLog, attempt: AttemptRecord) -> dict[str, JsonValue]:
+def _panel_focus_feedback(run: TaskRunRecord) -> dict[str, JsonValue]:
+    """Summarize the focus run; full evidence is available through task history."""
+    observation, assessment = run.observation, run.assessment
+    focus = {
+        "run_id": run.run_id,
+        "observation": {
+            "error": observation.error[:800] if observation.error else None,
+            "failure_kind": observation.failure_kind.value if observation.failure_kind is not None else None,
+        },
+        "assessment": None,
+        "assessor_error": run.assessor_error[:800] if run.assessor_error else None,
+    }
+    if assessment is not None:
+        evidence = assessment.evidence if isinstance(assessment.evidence, dict) else {}
+        summary = {
+            key: value[:160] if isinstance(value, str) else value
+            for key in ("status", "exit_code", "error_type", "stdout_truncated", "stderr_truncated",
+                        "test_summary_complete")
+            if type(value := evidence.get(key)) in (str, int, bool)
+        }
+        counts = evidence.get("test_counts")
+        if isinstance(counts, dict):
+            summary["test_counts"] = {
+                key: counts[key]
+                for key in ("passed", "failed", "error", "skipped", "xfailed", "xpassed", "deselected")
+                if type(counts.get(key)) is int
+            }
+        summary.update(_bounded_failures(evidence))
+        focus["assessment"] = {
+            "verdict": assessment.verdict.value, "observation": assessment.observation[:480], "evidence": summary,
+        }
+    return focus
+
+
+def _panel_case_id(run: TaskRunRecord) -> str:
+    case_id = run.task.task_input.get("instance_id") if isinstance(run.task.task_input, dict) else None
+    return case_id if isinstance(case_id, str) and case_id else run.task.task_id
+
+
+def _development_case(run: TaskRunRecord, baseline: TaskRunRecord | None, total: int) -> dict[str, JsonValue]:
+    row = _development_result(run, total)
+    row["case_id"] = _panel_case_id(run)
+    if baseline is not None:
+        before = _development_result(baseline, total, include_diagnostics=False)
+        row["baseline"] = before
+        if row["tests_passed"] is not None and before["tests_passed"] is not None:
+            row["passed_delta"] = row["tests_passed"] - before["tests_passed"]
+    return row
+
+
+def _development_result(run: TaskRunRecord, total: int, *, include_diagnostics: bool = True) -> dict[str, JsonValue]:
+    assessment = run.assessment if run.assessor_error is None else None
+    evidence = assessment.evidence if assessment is not None and isinstance(assessment.evidence, dict) else {}
+    verdict = assessment.verdict if assessment is not None else None
+    status = evidence.get("status")
+    counts = evidence.get("test_counts")
+    worker_deadline = (
+        verdict == EffectVerdict.NOT_MET and run.observation is not None
+        and run.observation.failure_kind == TaskFailureKind.WORKER_DEADLINE_EXCEEDED
+    )
+    passed = None
+    if verdict in (EffectVerdict.MET, EffectVerdict.NOT_MET):
+        if worker_deadline or status == "invalid" or (status == "timeout" and evidence.get("exit_code") == 124):
+            passed = 0
+        elif isinstance(counts, dict) and counts and (
+            not evidence.get("stdout_truncated") or evidence.get("test_summary_complete") is True
+        ):
+            count = counts.get("passed", 0)
+            if type(count) is int and 0 <= count <= total:
+                passed = count
+    row = {
+        "run_id": run.run_id, "verdict": verdict.value if verdict is not None else None,
+        "tests_passed": passed, "tests_total": total,
+    }
+    if not include_diagnostics:
+        return row
+    worker_error = run.observation.error if run.observation is not None else None
+    diagnostic = run.assessor_error or worker_error or (assessment.observation if assessment is not None else "")
+    if diagnostic:
+        row["diagnostic"] = diagnostic[:240]
+    row.update(_bounded_failures(evidence))
+    return row
+
+
+def _bounded_failures(evidence: dict) -> dict[str, JsonValue]:
+    summary = {}
+    for field, keys in (
+        ("failed_tests", ("id", "status")),
+        ("failure_details", ("test_id", "exception_type", "object_type", "missing_attribute")),
+    ):
+        details = evidence.get(field)
+        if isinstance(details, list) and details:
+            summary[field] = [
+                {key: item[key][:160] for key in keys if isinstance(item.get(key), str)}
+                for item in details[:3] if isinstance(item, dict)
+            ]
+    return summary
+
+
+def _previous_improvement(
+    log: AttemptLog, attempt: AttemptRecord, *, include_diagnostics: bool = True,
+) -> dict[str, JsonValue]:
     proposal = attempt.proposal or {}
     reference = {
         "attempt_id": attempt.attempt_id, "task_run_id": attempt.task_run_id,
@@ -149,7 +272,7 @@ def _previous_improvement(log: AttemptLog, attempt: AttemptRecord) -> dict[str, 
         "goal": (proposal.get("decision") or {}).get("goal"),
         "rationale": (proposal.get("rationale") or "")[:512],
     }
-    diagnostics = proposal_diagnostics(log, attempt)
+    diagnostics = proposal_diagnostics(log, attempt) if include_diagnostics else {}
     if diagnostics:
         reference["diagnostics"] = diagnostics
     return reference

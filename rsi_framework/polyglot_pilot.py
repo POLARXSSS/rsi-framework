@@ -29,7 +29,11 @@ def _write(path: Path, value: dict) -> None:
 def _framework_environment() -> dict[str, bytes]:
     """Snapshot the framework sources that a Polyglot proposal can inspect and change."""
     package = Path(__file__).resolve().parent
-    sources = sorted(package.glob("*.py"))
+    # Formal controllers and their queues execute on the experimental host.
+    sources = sorted(
+        path for path in package.glob("*.py")
+        if not path.name.startswith("polyglot_formal") and path.name != "polyglot_panel_execution.py"
+    )
     sources.append(package / "editing_guide.md")
     return {f"rsi_framework/{source.name}": source.read_bytes() for source in sources}
 

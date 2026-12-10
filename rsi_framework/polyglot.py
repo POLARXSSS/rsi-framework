@@ -119,11 +119,13 @@ class PolyglotDataset:
 class PolyglotPythonAssessor:
     """Run the pinned Python tests in a separate restricted Docker container."""
 
-    def __init__(self, dataset: PolyglotDataset, *, timeout_seconds: int = 20) -> None:
+    def __init__(self, dataset: PolyglotDataset, *, timeout_seconds: int = 20,
+                 retain_test_summary: bool = False) -> None:
         if type(timeout_seconds) is not int or timeout_seconds < 1:
             raise ValueError("Polyglot test timeout must be a positive integer.")
         self._dataset = dataset
         self._timeout = timeout_seconds
+        self._retain_test_summary = retain_test_summary
         self._image_ids: dict[str, str] = {}
 
     def __call__(self, task: TaskRequest, observation: TaskObservation) -> TaskAssessment:
@@ -199,11 +201,18 @@ class PolyglotPythonAssessor:
                     path = root / name
                     path.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
                     path.write_bytes(data)
-                code, streams = _run_tests(digest, command, root, self._timeout + 15, development=development)
+                output_options = {"retain_test_summary": True} if self._retain_test_summary else {}
+                code, streams = _run_tests(digest, command, root, self._timeout + 15, development=development,
+                                           **output_options)
                 details_frame = streams.pop("failure_details_frame", b"")
+                summary = streams.pop("stdout_test_summary", None)
                 evidence.update(streams)
                 evidence["exit_code"] = code
                 evidence.update(_test_summary(streams["stdout"], streams["stdout_truncated"]))
+                if summary is not None:
+                    counts = _test_summary(summary, False)["test_counts"]
+                    if counts:
+                        evidence.update(test_summary_complete=True, test_counts=counts)
                 if development and code in (1, 2):
                     evidence["failure_details"] = _failure_details(details_frame, evidence["failed_tests"])
         except (OSError, ValueError, subprocess.SubprocessError) as error:
@@ -211,7 +220,8 @@ class PolyglotPythonAssessor:
             evidence["error_type"] = type(error).__name__
             return finish(EffectVerdict.INCONCLUSIVE, "infra", "Could not run the pinned benchmark test container.")
         evidence["elapsed_ms"] = round((time.monotonic() - started) * 1000)
-        if code == 0 and re.search(r"\b[1-9][0-9]* passed\b", evidence["stdout"]):
+        if code == 0 and (re.search(r"\b[1-9][0-9]* passed\b", evidence["stdout"])
+                          or (evidence.get("test_summary_complete") and evidence["test_counts"].get("passed", 0))):
             return finish(EffectVerdict.MET, "pass", "All pinned tests passed.")
         if code in (1, 2):
             return finish(EffectVerdict.NOT_MET, "fail", "The submitted solution failed the pinned tests.")
@@ -267,7 +277,7 @@ def _diagnostic_identifier(value: object) -> bool:
 
 
 def _run_tests(image: str, command: list[str], directory: Path, timeout_seconds: int, *,
-               development: bool = False) -> tuple[int, dict]:
+               development: bool = False, retain_test_summary: bool = False) -> tuple[int, dict]:
     name = f"rsi-poly-judge-{uuid.uuid4().hex}"
     arguments = [
         "docker", "run", "--rm", "--name", name, "--pull=never", "--network=none", "--read-only",
@@ -289,6 +299,7 @@ def _run_tests(image: str, command: list[str], directory: Path, timeout_seconds:
     arguments.extend((image, *command[1:]))
     buffers = {stream: bytearray() for stream in ("stdout", "stderr")}
     totals = dict.fromkeys(buffers, 0)
+    stdout_tail = bytearray()
     details_frame: bytes | None = None
 
     def drain(stream: str, pipe) -> None:
@@ -310,6 +321,10 @@ def _run_tests(image: str, command: list[str], directory: Path, timeout_seconds:
             remaining = _OUTPUT_LIMIT - len(buffers[stream])
             if remaining:
                 buffers[stream].extend(chunk[:remaining])
+            if retain_test_summary and stream == "stdout":
+                stdout_tail.extend(chunk)
+                if len(stdout_tail) > _OUTPUT_LIMIT:
+                    del stdout_tail[:-_OUTPUT_LIMIT]
 
     with subprocess.Popen(arguments, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
         readers = [Thread(target=drain, args=(stream, getattr(process, stream))) for stream in buffers]
@@ -329,6 +344,11 @@ def _run_tests(image: str, command: list[str], directory: Path, timeout_seconds:
                 reader.join()
     streams = {stream: data.decode("utf-8", errors="replace") for stream, data in buffers.items()}
     streams.update({f"{stream}_truncated": count > _OUTPUT_LIMIT for stream, count in totals.items()})
+    if retain_test_summary and streams["stdout_truncated"] and stdout_tail.endswith(b"\n"):
+        # Discard an initial fragment so only the complete final pytest line can supply counts.
+        lines = stdout_tail.splitlines()
+        if len(lines) > 1:
+            streams["stdout_test_summary"] = lines[-1].decode("utf-8", errors="replace")
     if details_frame is not None:
         streams["failure_details_frame"] = details_frame
     return code, streams

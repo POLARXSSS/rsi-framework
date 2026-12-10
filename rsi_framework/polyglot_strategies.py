@@ -361,6 +361,8 @@ def propose(context):
         feedback["reply_diagnostics"] = order.feedback["reply_diagnostics"]
     if order.feedback.get("trajectory"):
         feedback["trajectory"] = order.feedback["trajectory"]
+    if order.feedback.get("development_panel"):
+        feedback["development_panel"] = order.feedback["development_panel"]
     details = {
         "development_task": order.task.goal, "feedback": feedback,
         "editable_areas": order.editable_areas, "tools": tools,
@@ -414,6 +416,11 @@ def propose(context):
             )
     if MAX_CALLS is not None:
         system += f' There are at most {MAX_CALLS} model replies including the final tool call.'
+    if "development_panel" in feedback:
+        system += (
+            " The development panel shows this solver's passed and total tests on each case and the previous "
+            "solver's results where available. Use repeated failure and regression patterns to choose a reusable edit."
+        )
     initial = [{"role": "system", "content": system},
                {"role": "user", "content": json.dumps(details, ensure_ascii=False)}]
     exchanges = []
@@ -787,6 +794,8 @@ def _focus_solver_edit(feedback, source, editor):
                 "Choose different settings only when the submission and test evidence justify them."
             ),
         )
+    if "development_panel" in feedback:
+        diagnostics["development_panel"] = feedback["development_panel"]
     brief = (
         json.dumps(diagnostics, ensure_ascii=False)
         + "\\n\\nCurrent _solve_workspace_task definition\\n```python\\n"

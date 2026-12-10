@@ -254,7 +254,8 @@ def _test_pass_fraction(totals: Mapping[str, int], run: TaskRunRecord) -> float 
     code = evidence.get("exit_code")
     if assessment.verdict == EffectVerdict.NOT_MET and (status == "invalid" or (status == "timeout" and code == 124)):
         return 0.0
-    if (status, code) not in (("pass", 0), ("fail", 1), ("fail", 2)) or evidence.get("stdout_truncated"):
+    if ((status, code) not in (("pass", 0), ("fail", 1), ("fail", 2))
+            or (evidence.get("stdout_truncated") and evidence.get("test_summary_complete") is not True)):
         return None
     counts = evidence.get("test_counts")
     if (not isinstance(counts, dict) or not counts
